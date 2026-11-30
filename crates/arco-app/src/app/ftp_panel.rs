@@ -2205,7 +2205,7 @@ mod tests {
         assert_eq!(report.completed, 0);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
 
-        let pane = read_panel(&location, &cancel).unwrap();
+        let pane = read_panel(&location, false, &cancel).unwrap();
         assert!(
             pane.directory
                 .entries
@@ -2264,7 +2264,7 @@ mod tests {
             .session
             .create_sync_directory(&panel.directory, "erster Ordner", &cancel)
             .unwrap();
-        let listing = read_panel(&panel, &cancel).unwrap();
+        let listing = read_panel(&panel, false, &cancel).unwrap();
         assert_eq!(listing.directory.entries[0].kind, Kind::Directory);
         let entry = &listing.ftp.as_ref().unwrap().listing.entries[0];
         panel
@@ -2283,7 +2283,7 @@ mod tests {
             .session
             .upload(&child, &file, "file.txt", false, &cancel)
             .unwrap();
-        let fresh = read_panel(&panel, &cancel).unwrap();
+        let fresh = read_panel(&panel, true, &cancel).unwrap();
         let selected = &fresh.ftp.as_ref().unwrap().listing.entries[0];
         let mut progress = Vec::new();
         let report = delete_selection(
@@ -2299,7 +2299,7 @@ mod tests {
         assert_eq!(progress.first(), Some(&(0, 2)));
         assert_eq!(progress.last(), Some(&(2, 2)));
         assert!(
-            read_panel(&panel, &cancel)
+            read_panel(&panel, false, &cancel)
                 .unwrap()
                 .directory
                 .entries
