@@ -5,6 +5,7 @@ use super::{
     Connection, Entry, LIST_LIMIT, ListFormat, Listing, Session, SyncUpload, Url, check_cancel,
     check_segment, invalid_input,
 };
+pub use arco_core::profile::MAX_SSH_JUMPS;
 use arco_core::ssh_host_keys::HostKeyPins;
 use chrono::DateTime;
 use std::fs::File;
@@ -29,6 +30,7 @@ mod terminal;
 pub(crate) use terminal::console_bridge;
 mod transport;
 mod upload_resume;
+pub(super) use upload_resume::ResumeReplacement;
 mod wire;
 pub(super) use transport::SftpConnection;
 pub(super) use transport::SshConnection;
@@ -39,8 +41,6 @@ pub enum SshAgent {
     OpenSsh,
     Pageant,
 }
-
-pub const MAX_SSH_JUMPS: usize = 8;
 
 pub struct SshChallenge {
     pub endpoint: String,
@@ -354,6 +354,12 @@ impl Session {
         stamp: &str,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.with_entry(self, directory, entry, cancel, |raw, wire, entry| {
+                raw.set_ssh_modified(wire, entry, stamp, cancel)
+            });
+        }
         let url = self.file(directory, &entry.name)?;
         self.verify_sync_entry(directory, entry, cancel)?;
         match self.security() {
@@ -405,19 +411,30 @@ impl Session {
         let url = self.file(directory, &entry.name)?;
         self.verify_sync_entry(directory, entry, cancel)?;
         let remote = path(&url)?;
-        if let Some(digest) =
-            self.sftp_operation(cancel, |wire| wire.checksum(&remote, algorithm))?
+        if !self.is_winscp_encrypted()
+            && let Some(digest) =
+                self.sftp_operation(cancel, |wire| wire.checksum(&remote, algorithm))?
         {
             self.verify_sync_entry(directory, entry, cancel)?;
             return Ok(checksum_hex(&digest));
         }
-        let observe = |received| {
-            progress(super::DownloadProgress {
-                received,
-                total: entry.size,
-                phase: super::DownloadPhase::Receiving,
-            });
-            Ok(())
+        let mut receive = |output: &mut dyn Write| {
+            if let Some(view) = &self.winscp_crypto {
+                return view.receive(self, &url, output, entry.size, cancel, |update| {
+                    if let Some(update) = update {
+                        progress(update);
+                    }
+                    Ok(())
+                });
+            }
+            self.receive_sftp_file(&url, output, 0, entry.size, cancel, |received| {
+                progress(super::DownloadProgress {
+                    received,
+                    total: entry.size,
+                    phase: super::DownloadPhase::Receiving,
+                });
+                Ok(())
+            })
         };
         let mut digest: Box<dyn DynDigest> = match algorithm {
             super::ChecksumAlgorithm::Sha512 => Box::new(Sha512::new()),
@@ -428,7 +445,7 @@ impl Session {
             super::ChecksumAlgorithm::Md5 => Box::new(md5::Md5::new()),
             super::ChecksumAlgorithm::Crc32 => {
                 let mut digest = flate2::CrcWriter::new(io::sink());
-                self.receive_sftp_file(&url, &mut digest, 0, entry.size, cancel, observe)?;
+                receive(&mut digest)?;
                 self.verify_sync_entry(directory, entry, cancel)?;
                 return Ok(format!("{:08x}", digest.crc().sum()));
             }
@@ -443,14 +460,7 @@ impl Session {
                 Ok(())
             }
         }
-        self.receive_sftp_file(
-            &url,
-            &mut DigestWriter(digest.as_mut()),
-            0,
-            entry.size,
-            cancel,
-            observe,
-        )?;
+        receive(&mut DigestWriter(digest.as_mut()))?;
         self.verify_sync_entry(directory, entry, cancel)?;
         Ok(checksum_hex(&digest.finalize()))
     }
@@ -485,6 +495,9 @@ impl Session {
         cancel: &AtomicBool,
         operation: impl FnOnce(&mut SftpConnection) -> io::Result<T>,
     ) -> io::Result<T> {
+        if self.is_winscp_encrypted() {
+            return Err(super::winscp_crypto::unsupported());
+        }
         let mut connection = loop {
             check_cancel(cancel)?;
             match self.ssh.try_lock() {
@@ -506,12 +519,46 @@ impl Session {
         result
     }
 
+    pub(super) fn validate_cached_sftp_directory(
+        &self,
+        root: &Url,
+        directory: &Url,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let root = path(root)?;
+        let directory = path(directory)?;
+        let root = root.trim_end_matches('/');
+        if directory == root || (root.is_empty() && directory == "/") {
+            return Ok(());
+        }
+        let suffix = directory
+            .strip_prefix(root)
+            .and_then(|path| path.strip_prefix('/'))
+            .ok_or_else(|| invalid_input("Der SFTP-Pfad liegt außerhalb des Serverordners."))?;
+        self.sftp_operation(cancel, |wire| {
+            let mut prefix = root.to_owned();
+            for name in suffix.split('/') {
+                check_cancel(cancel)?;
+                prefix.push('/');
+                prefix.push_str(name);
+                let metadata = wire.lstat(&prefix)?;
+                if metadata.is_symlink() || metadata.directory() != Some(true) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn list_sftp(
         &self,
         directory: &Url,
         strict: bool,
         cancel: &AtomicBool,
     ) -> io::Result<Listing> {
+        if let Some(view) = &self.winscp_crypto {
+            return view.list(self, directory, strict, cancel);
+        }
         self.validate(directory)?;
         let path = path(directory)?;
         self.sftp_operation(cancel, |sftp| {

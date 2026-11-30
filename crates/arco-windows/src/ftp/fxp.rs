@@ -46,6 +46,7 @@ impl Session {
         (target_dir, target_file): (&Url, &str),
         cancel: &AtomicBool,
     ) -> io::Result<u64> {
+        let _navigation = other.navigation_mutation();
         check_segment(source_file)?;
         check_segment(target_file)?;
         let mut pair = self.fxp_controls(source_dir, other, target_dir, cancel)?;
@@ -74,6 +75,7 @@ impl Session {
         copy: FxpCopy<'_>,
         cancel: &AtomicBool,
     ) -> io::Result<Entry> {
+        let _navigation = other.navigation_mutation();
         let size = copy
             .source
             .size

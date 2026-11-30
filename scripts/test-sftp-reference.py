@@ -27,6 +27,7 @@ from socks4_fixture import read_connect, reply_code
 
 import paramiko
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.serialization import (
     BestAvailableEncryption, Encoding, NoEncryption, PrivateFormat,
 )
@@ -765,7 +766,11 @@ class Files(paramiko.SFTPServerInterface):
         fd = os.open(path, flags | os.O_BINARY, attrs.st_mode or 0o600)
         writable = bool(flags & (os.O_WRONLY | os.O_RDWR))
         file = os.fdopen(fd, "r+b" if writable else "rb", buffering=0)
-        if path.name == "sftp-reconnect.bin" or path.name.endswith(".filepart"):
+        direction = "write" if writable else "read"
+        tree = (path.parent, direction)
+        if tree in getattr(self.login.server, "tree_resume_offsets", {}):
+            handle = TreeResumeFile(flags, self.login.server, tree)
+        elif path.name == "sftp-reconnect.bin" or path.name.endswith(".filepart"):
             handle = DropOnce(flags, self.login, path.name == "sftp-reconnect.bin")
         elif not writable and path.name in ParallelRead.names:
             handle = ParallelRead(flags, self.login, path.name)
@@ -838,6 +843,9 @@ class Files(paramiko.SFTPServerInterface):
     @sftp_operation
     def rename(self, before, after):
         source, target = self.local(before), self.local(after)
+        if (source.name.endswith(".filepart")
+                and target == getattr(self.login.server, "blocked_resumable_publication", None)):
+            return paramiko.SFTP_PERMISSION_DENIED
         if target in self.login.server.symlinks:
             return paramiko.SFTP_FAILURE
         if source in self.login.server.symlinks:
@@ -885,6 +893,26 @@ class DropOnce(paramiko.SFTPHandle):
             self.login.server.interrupted_upload = True
             self.login.connection.close()
         return result
+
+
+class TreeResumeFile(paramiko.SFTPHandle):
+    def __init__(self, flags, server, key):
+        super().__init__(flags)
+        self.server = server
+        self.key = key
+
+    def stop(self, offset):
+        self.server.tree_resume_offsets[self.key].append(offset)
+        if offset >= 96 * 1024 and self.server.tree_resume_faults[self.key]:
+            self.server.tree_resume_faults[self.key] = False
+            return True
+        return False
+
+    def read(self, offset, length):
+        return paramiko.SFTP_PERMISSION_DENIED if self.stop(offset) else super().read(offset, length)
+
+    def write(self, offset, data):
+        return paramiko.SFTP_PERMISSION_DENIED if self.stop(offset) else super().write(offset, data)
 
 
 class ParallelRead(paramiko.SFTPHandle):
@@ -1506,6 +1534,297 @@ def properties(server, prefix):
     }
 
 
+def reference_winscp_encryption(executable, work, server, winscp=None):
+    profile = work / "winscp-encryption.json"
+    root = server.root / "encrypted-reference"
+    root.mkdir()
+    (root / "plain.txt").write_bytes(b"existing unencrypted file")
+    key = bytes(range(32))
+    port = server.server_address[1]
+    pin = properties(server, "TEST_")["TEST_FINGERPRINT"]
+    settings = {
+        "address": f"sftp://127.0.0.1:{port}/{root.name}/",
+        "security": "sftp", "user": "arco", "ssh_fingerprint": pin,
+    }
+    profile.write_text(json.dumps({"ftp_profiles": {
+        "EncryptedFixture": settings,
+        "ScopedFixture": dict(settings, address=f"sftp://127.0.0.1:{port}/",
+                              recycle_remote=True, recycle_overwrites=True),
+    }}), encoding="utf-8")
+    folder_name = "Archiv Ä"
+    source_name = "Grüße aus WinSCP.bin"
+    arco_name = "Grüße aus Arco.bin"
+    sample = b"WinSCP round trip\x00\xff" * 1234
+    outgoing = b"Arco round trip\xff\x00" * 2345
+    (work / "winscp-source.bin").write_bytes(sample)
+    (work / "arco-source.bin").write_bytes(outgoing)
+    (work / "empty.bin").touch()
+
+    def transform(value, salt):
+        context = Cipher(algorithms.AES(key), modes.CTR(salt)).encryptor()
+        return context.update(value) + context.finalize()
+
+    def wire_name(value, salt):
+        encoded = base64.b64encode(salt + transform(value.encode("utf-8"), salt))
+        return encoded.decode("ascii").rstrip("=").replace("/", "_") + ".aesctr.enc"
+
+    def clear_name(wire):
+        encoded = wire.removesuffix(".aesctr.enc").replace("_", "/")
+        raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4))
+        return transform(raw[16:], raw[:16]).decode("utf-8")
+
+    def real_client(*commands):
+        script = work / "winscp-interop.txt"
+        host_key = f"{server.host_key.get_name()} {server.host_key.get_bits()} {pin.removeprefix('SHA256:')}"
+        script.write_text("\n".join((
+            "option batch abort",
+            "option confirm off",
+            f'open sftp://arco:fixture-only@127.0.0.1:{port}/{root.name}/ '
+            f'-hostkey="{host_key}" -rawsettings EncryptKeyPlain={key.hex()}',
+            *commands, "exit", "",
+        )), encoding="utf-8-sig")
+        result = subprocess.run(
+            [str(winscp.resolve()), "/ini=nul", f"/script={script}"],
+            cwd=work, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+
+    if winscp:
+        real_client(f'mkdir "{folder_name}"', f'cd "{folder_name}"',
+                    f'put -transfer=binary winscp-source.bin "{source_name}"')
+    else:
+        wire_folder = root / wire_name(folder_name, bytes(range(16)))
+        wire_folder.mkdir()
+        salt = bytes(range(240, 256))
+        (wire_folder / wire_name(source_name, bytes(range(16, 32)))).write_bytes(
+            b"aesctr.........." + salt + transform(sample, salt),
+        )
+
+    def run(*commands, expected=0, key_bytes=key, scoped=False):
+        setup = ("open ScopedFixture", f'cd "/{root.name}"') if scoped else ("open EncryptedFixture",)
+        result = subprocess.run(
+            [str(executable.resolve()), "--profile", str(profile), "--script", "-",
+             "--password-env", "ARCO_WINSCP_FIXTURE_PASSWORD"],
+            cwd=work, input="\n".join((*setup, *commands, "")),
+            env=dict(os.environ, ARCO_WINSCP_FIXTURE_PASSWORD="fixture-only",
+                     ARCO_WINSCP_FIXTURE_KEY=key_bytes.hex()),
+            capture_output=True, encoding="utf-8", timeout=90,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        if expected:
+            return [json.loads(result.stderr)]
+        return [json.loads(line)["event"] for line in result.stdout.splitlines() if '"event"' in line]
+
+    enable = "encryption winscp ARCO_WINSCP_FIXTURE_KEY"
+    events = run(
+        enable, "ls", f'cd "{folder_name}"', "ls",
+        f'get "{source_name}" received.bin', f'put arco-source.bin "{arco_name}"',
+        "put empty.bin Leer.bin", 'mkdir "Leerer Ordner"', "rmdir \"Leerer Ordner\"",
+        f'mv "{source_name}" "Umbenannt.bin"', "ls", "encryption off", "ls",
+    )
+    assert {item["name"] for item in events[2]["entries"]} == {folder_name, "plain.txt"}
+    assert events[4]["entries"][0]["size"] == len(sample)
+    assert (work / "received.bin").read_bytes() == sample
+    assert {item["name"] for item in events[11]["entries"]} == {arco_name, "Leer.bin", "Umbenannt.bin"}
+    wire_folder, = (entry for entry in root.iterdir() if entry.is_dir())
+    assert wire_folder.name.endswith(".aesctr.enc") and clear_name(wire_folder.name) == folder_name
+    raw_files = {clear_name(entry.name): entry.read_bytes() for entry in wire_folder.iterdir()}
+    encoded = raw_files[arco_name]
+    assert encoded[:16] == b"aesctr.........."
+    assert transform(encoded[32:], encoded[16:32]) == outgoing
+    assert raw_files["Leer.bin"] == b""
+    assert (root / "plain.txt").read_bytes() == b"existing unencrypted file"
+    run(enable, f'cd "{folder_name}"', expected=1, key_bytes=b"\x91" * 32)
+    run(enable, "cd /", expected=1)
+    changes = work / "changed"
+    changes.mkdir()
+    (changes / arco_name).write_bytes(b"updated by Arco")
+    updated = run(enable, f'cd "{folder_name}"', 'synchronize remote -criteria=size changed',
+                  f'get "{arco_name}" updated.bin', f'checksum sha-256 "{arco_name}"')
+    assert (work / "updated.bin").read_bytes() == b"updated by Arco"
+    assert updated[-1]["checksum"] == hashlib.sha256(b"updated by Arco").hexdigest()
+    if winscp:
+        real_client(f'cd "{folder_name}"', f'get -transfer=binary "{arco_name}" winscp-received.bin',
+                    "get -transfer=binary Umbenannt.bin winscp-renamed.bin")
+        assert (work / "winscp-received.bin").read_bytes() == b"updated by Arco"
+        assert (work / "winscp-renamed.bin").read_bytes() == sample
+    else:
+        readback = next(entry.read_bytes() for entry in wire_folder.iterdir() if clear_name(entry.name) == arco_name)
+        assert transform(readback[32:], readback[16:32]) == b"updated by Arco"
+    run(enable, f'cd "{folder_name}"', "rm Leer.bin")
+    assert "Leer.bin" not in {clear_name(entry.name) for entry in wire_folder.iterdir()}
+    print("Encrypted SFTP folders passed bidirectional WinSCP-format interoperation.")
+
+    # Force a fault after durable data. Every retry starts a fresh CLI process.
+    resume_name = "Fortsetzung.bin"
+    resume_data = bytes(index % 251 for index in range(256_001))
+    (work / "resume-source.bin").write_bytes(resume_data)
+    cd = f'cd "{folder_name}"'
+    upload, download = (wire_folder, "write"), (wire_folder, "read")
+    server.tree_resume_faults = {upload: True, download: False}
+    server.tree_resume_offsets = {upload: [], download: []}
+    put = f'put -resume resume-source.bin "{resume_name}"'
+    failure = run(enable, cd, put, expected=1)
+    parts = list(wire_folder.glob("*.filepart"))
+    assert len(parts) == 1, (failure, parts)
+    part = parts[0]
+    saved = part.read_bytes()
+    assert 96 * 1024 <= len(saved) < len(resume_data) + 32
+    assert saved.startswith(b"aesctr..........") and resume_data[:64] not in saved
+    assert not server.tree_resume_faults[upload]
+    part.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+    run(enable, cd, put, expected=1)
+    part.write_bytes(saved)
+    server.tree_resume_offsets[upload].clear()
+    run(enable, cd, put)
+    assert server.tree_resume_offsets[upload][0] > 0
+    assert not part.exists()
+    final = next(entry for entry in wire_folder.iterdir() if clear_name(entry.name) == resume_name)
+    ciphertext = final.read_bytes()
+    assert transform(ciphertext[32:], ciphertext[16:32]) == resume_data
+
+    server.tree_resume_faults[download] = True
+    get = f'get -resume "{resume_name}" resumed.bin'
+    run(enable, cd, get, expected=1)
+    assert not (work / "resumed.bin").exists()
+    part, = work.glob(".arco-ftp-*.segments.part")
+    saved = part.read_bytes()
+    assert saved == ciphertext[:len(saved)] and len(saved) >= 96 * 1024
+    part.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+    run(enable, cd, get, expected=1)
+    part.write_bytes(saved)
+    server.tree_resume_offsets[download].clear()
+    run(enable, cd, get)
+    assert server.tree_resume_offsets[download][0] > 0
+    assert (work / "resumed.bin").read_bytes() == resume_data
+    assert not list(work.glob(".arco-ftp-*"))
+    if winscp:
+        real_client(cd, f'get -transfer=binary "{resume_name}" winscp-resumed.bin')
+        assert (work / "winscp-resumed.bin").read_bytes() == resume_data
+    print("Encrypted SFTP uploads and downloads resumed after faults, rejected altered checkpoints and published compatible data.")
+
+    original = f"{folder_name}/{resume_name}"
+    events = run(enable, f'ln "{original}" Dokument-Link', "readlink Dokument-Link",
+                 "get Dokument-Link via-link.bin", f'ln "{folder_name}" Ordner-Link', "cd Ordner-Link")
+    assert events[3]["target"] == original
+    assert events[-1]["remote"].endswith(f"/{folder_name}/")
+    assert (work / "via-link.bin").read_bytes() == resume_data
+    link_path = next(path for path in server.symlinks if path.parent == root
+                     and path.name.endswith(".aesctr.enc") and clear_name(path.name) == "Dokument-Link")
+    assert server.symlinks[link_path] == f"{wire_folder.name}/{final.name}"
+    run(enable, f'setlink Dokument-Link "{original}" plain.txt', "get Dokument-Link new-link.bin")
+    assert (work / "new-link.bin").read_bytes() == b"existing unencrypted file"
+    run(enable, f'setlink Dokument-Link "{original}" plain.txt', expected=1)
+    run(enable, 'ln "../outside.txt" Verboten', expected=1)
+    run(enable, 'ln Dokument-Link Kette', 'setlink Dokument-Link plain.txt Kette')
+    run(enable, 'get Dokument-Link loop.bin', expected=1)
+    assert not (work / "loop.bin").exists()
+    run(enable, "rm Dokument-Link Kette Ordner-Link")
+    assert final.read_bytes() == ciphertext
+    run(enable, cd, "mkdir Tiefer")
+    run(enable, f'ln "{folder_name}/Tiefer" Tiefen-Link')
+    deep_link = next(path for path in server.symlinks
+                     if path.parent == root and path.name.endswith(".aesctr.enc")
+                     and clear_name(path.name) == "Tiefen-Link")
+    server.symlinks[root / "Alt-Link"] = f"{deep_link.name}/../{final.name}"
+    events = run(enable, "readlink Alt-Link", "get Alt-Link deep-linked.bin")
+    assert events[2]["target"] == f"Tiefen-Link/../{resume_name}"
+    assert (work / "deep-linked.bin").read_bytes() == resume_data
+    run(enable, "rm Alt-Link Tiefen-Link")
+    print("Encrypted symbolic links preserved their physical targets and supported lookup, traversal, updates and safe deletion.")
+
+    slot = run(enable, cd, f'rm "{resume_name}"', scoped=True)[-1]["slot"]
+    trash = root / ".arco-trash"
+    assert not (server.root / ".arco-trash").exists()
+    assert not final.exists() and (trash / slot / final.name).read_bytes() == ciphertext
+    assert {item["name"] for item in run(enable, "trash", scoped=True)[-1]["slots"]} == {slot}
+    run(enable, cd, f'put resume-source.bin "{resume_name}"')
+    duplicate = next(entry for entry in wire_folder.iterdir() if clear_name(entry.name) == resume_name)
+    assert duplicate.name != final.name
+    run(enable, f'trash restore {slot} "{folder_name}"', expected=1, scoped=True)
+    assert duplicate.exists() and (trash / slot / final.name).read_bytes() == ciphertext
+    run(enable, cd, f'rm -permanent "{resume_name}"')
+    run(enable, f'trash restore {slot} "{folder_name}"', scoped=True)
+    assert final.read_bytes() == ciphertext
+    assert list(trash.iterdir()) == []
+    changes = work / "overwrite"
+    changes.mkdir()
+    (changes / resume_name).write_bytes(b"overwritten in the encrypted view")
+    run(enable, cd, "synchronize remote -criteria=size overwrite", scoped=True)
+    backup, = trash.iterdir()
+    assert (backup / final.name).read_bytes() == ciphertext
+    run(enable, 'mkdir Wiederhergestellt', f'trash restore {backup.name} Wiederhergestellt',
+        f'get "Wiederhergestellt/{resume_name}" from-trash.bin', scoped=True)
+    assert (work / "from-trash.bin").read_bytes() == resume_data
+    link_slot = run(enable, 'ln plain.txt Papierkorb-Link', 'rm Papierkorb-Link', scoped=True)[-1]["slot"]
+    run(enable, f"trash restore {link_slot}", "get Papierkorb-Link restored-link.bin", scoped=True)
+    assert (work / "restored-link.bin").read_bytes() == b"existing unencrypted file"
+    print("Encrypted SFTP recycling, overwrite backups and restore conflicts passed within the mounted root.")
+
+    replacement_data = bytes(255 - byte for byte in resume_data)
+    (work / "replacement-source.bin").write_bytes(replacement_data)
+    old = final.read_bytes()
+    before = final.stat()
+    put = f'put -resume -overwrite replacement-source.bin "{resume_name}"'
+    server.tree_resume_faults[upload] = True
+    run(enable, cd, put, scoped=True, expected=1)
+    assert final.read_bytes() == old
+    part, = wire_folder.glob("*.filepart")
+    receipt, = wire_folder.glob("*.filepart.base")
+    assert len(receipt.read_bytes()) == 32
+    assert part.read_bytes().startswith(b"aesctr..........")
+    altered = old[:-1] + bytes([old[-1] ^ 1])
+    final.write_bytes(altered)
+    os.utime(final, ns=(before.st_atime_ns, before.st_mtime_ns))
+    server.tree_resume_offsets[upload].clear()
+    rejection = run(enable, cd, put, scoped=True, expected=1)
+    assert "fortsetzbaren Überschreibauftrag" in rejection[0]["error"], rejection
+    assert server.tree_resume_offsets[upload] == []
+    assert final.read_bytes() == altered
+    final.write_bytes(old)
+    os.utime(final, ns=(before.st_atime_ns, before.st_mtime_ns))
+    server.blocked_resumable_publication = final
+    run(enable, cd, put, scoped=True, expected=1)
+    assert server.tree_resume_offsets[upload][0] > 0
+    assert final.read_bytes() == old
+    assert part.exists() and receipt.exists() and not list(trash.iterdir())
+    server.blocked_resumable_publication = None
+    server.tree_resume_offsets[upload].clear()
+    run(enable, cd, put, scoped=True)
+    assert server.tree_resume_offsets[upload] == []
+    assert not part.exists() and not receipt.exists()
+    archived, = trash.iterdir()
+    assert (archived / final.name).read_bytes() == old
+    replaced = final.read_bytes()
+    assert transform(replaced[32:], replaced[16:32]) == replacement_data
+    if winscp:
+        real_client(cd, f'get -transfer=binary "{resume_name}" winscp-replacement.bin')
+        assert (work / "winscp-replacement.bin").read_bytes() == replacement_data
+    run(enable, cd, f'put -resume -overwrite resume-source.bin "{resume_name}"')
+    replaced = final.read_bytes()
+    assert transform(replaced[32:], replaced[16:32]) == resume_data
+    (root / "plain-overwrite.txt").write_bytes(b"old plaintext")
+    run(enable, "put -resume -overwrite replacement-source.bin plain-overwrite.txt")
+    assert (root / "plain-overwrite.txt").read_bytes() == replacement_data
+    run(enable, "put -resume -overwrite replacement-source.bin missing.txt", expected=1)
+    print("Encrypted resumable replacement preserved the old file, detected changed content and kept optional backups.")
+
+    tree = work / "Fortsetzbarer Baum"
+    (tree / "Zweig" / "Leer").mkdir(parents=True)
+    (tree / "Zweig" / "Inhalt.bin").write_bytes(resume_data)
+    (work / "tree-download").mkdir()
+    run(enable, 'put -recursive -resume "Fortsetzbarer Baum"')
+    again = run(enable, 'put -recursive -resume "Fortsetzbarer Baum"')[-1]
+    assert again["skipped"] == 1 and again["completed"] == 0, again
+    run(enable, 'get -recursive -resume "Fortsetzbarer Baum" tree-download')
+    restored_tree = work / "tree-download" / tree.name
+    assert (restored_tree / "Zweig" / "Leer").is_dir()
+    assert (restored_tree / "Zweig" / "Inhalt.bin").read_bytes() == resume_data
+    print("Encrypted resumable directory transfers preserved empty folders and skipped a verified existing file.")
+
+
 def reference_link_script(executable, work, server):
     settings = properties(server, "LINK_")
     profile = work / "link-profile.json"
@@ -1727,6 +2046,89 @@ def reference_local_proxy_script(executable, work, server, command):
     print("SFTP local proxy: saved profile, local DNS and script listing passed.")
 
 
+def reference_tree_resume(executable, work, server):
+    profile = work / "tree-resume.json"
+    link = properties(server, "")
+    profile.write_text(json.dumps({"ftp_profiles": {"Tree": {
+        "address": link["URL"], "user": "arco", "security": "sftp",
+        "ssh_fingerprint": link["FINGERPRINT"],
+    }}}), encoding="utf-8")
+    local = work / "tree-resume-local"
+    source = local / "source tree"
+    (source / "nested" / "empty").mkdir(parents=True)
+    (source / "already.txt").write_bytes(b"same on both sides")
+    content = bytes(index % 251 for index in range(240_000))
+    (source / "nested" / "Payload.BIN").write_bytes(content)
+    (source / "nested" / "excluded.log").write_bytes(b"filtered")
+    downloads = local / "downloads"
+    downloads.mkdir()
+    remote = server.root / "source tree"
+    upload = (remote / "nested", "write")
+    download = (remote / "nested", "read")
+    server.tree_resume_faults = {upload: True}
+    server.tree_resume_offsets = {upload: []}
+
+    def run(command, expected=0):
+        result = subprocess.run([
+            str(executable.resolve()), "--profile", str(profile), "--script", "-",
+            "--password-env", "ARCO_TEST_TREE_RESUME_PASSWORD",
+        ], input=f'lcd "{local}"\nopen Tree\n{command}\n', capture_output=True,
+            encoding="utf-8", timeout=60,
+            env=dict(os.environ, ARCO_TEST_TREE_RESUME_PASSWORD="fixture-only"))
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        if expected:
+            return json.loads(result.stderr)["error"]
+        return json.loads(result.stdout.splitlines()[-1])["event"]
+
+    put = 'put -recursive -resume -namecase=lower "-filemask=*.txt;*.bin" "source tree" .'
+    run(put, expected=1)
+    assert not server.tree_resume_faults[upload]
+    assert (remote / "already.txt").read_bytes() == (source / "already.txt").read_bytes()
+    assert not (remote / "nested" / "payload.bin").exists()
+    server.tree_resume_offsets[upload].clear()
+    result = run(put)
+    assert result["completed"] == 1 and result["skipped"] == 1, result
+    assert server.tree_resume_offsets[upload][0] > 0, server.tree_resume_offsets[upload]
+    assert (remote / "nested" / "payload.bin").read_bytes() == content
+    assert not list((remote / "nested").glob("*.filepart"))
+    assert not (remote / "nested" / "excluded.log").exists()
+
+    existing = remote / "already.txt"
+    initial = existing.read_bytes()
+    altered = b"y" * len(initial)
+    existing.write_bytes(altered)
+    new = source / "new.txt"
+    new.write_bytes(b"must not be uploaded")
+    assert "Quellinhalt" in run(put, expected=1)
+    assert existing.read_bytes() == altered and not (remote / "new.txt").exists()
+    existing.write_bytes(initial)
+    new.unlink()
+
+    server.tree_resume_faults[download] = True
+    server.tree_resume_offsets[download] = []
+    get = 'get -recursive -resume "source tree" downloads/'
+    run(get, expected=1)
+    assert not server.tree_resume_faults[download]
+    received = downloads / "source tree"
+    destination = received / "nested" / "payload.bin"
+    assert not destination.exists() and (received / "already.txt").is_file()
+    server.tree_resume_offsets[download].clear()
+    result = run(get)
+    assert result["completed"] == 1 and result["skipped"] == 1, result
+    assert server.tree_resume_offsets[download][0] > 0, server.tree_resume_offsets[download]
+    assert destination.read_bytes() == content
+    assert (received / "nested" / "empty").is_dir()
+    assert run(get) == {"downloaded": [], "completed": 0, "skipped": 2}
+
+    existing = received / "already.txt"
+    changed = b"x" * existing.stat().st_size
+    existing.write_bytes(changed)
+    (remote / "new.bin").write_bytes(b"must not be published")
+    assert "Quellinhalt" in run(get, expected=1)
+    assert existing.read_bytes() == changed and not (received / "new.bin").exists()
+    print("SFTP recursive resume: new process reused partial uploads and downloads and verified completed files.")
+
+
 def main():
     logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1734,7 +2136,19 @@ def main():
     parser.add_argument("--app-harness", type=Path, help="Already built arco-commander unit test harness")
     parser.add_argument("--net-exe", type=Path, help="Already built arco-net console executable")
     parser.add_argument("--backend-only", action="store_true", help="Run the arco-windows reference tests only")
+    parser.add_argument("--winscp-exe", type=Path, help="Use the real WinSCP console in the encryption reference")
+    parser.add_argument("--encryption-only", action="store_true", help="Run only the encrypted folder reference")
     args = parser.parse_args()
+    if args.encryption_only:
+        if not args.net_exe:
+            parser.error("--encryption-only requires --net-exe")
+        with tempfile.TemporaryDirectory(prefix="arco-winscp-encryption-") as fixture:
+            work = Path(fixture).resolve()
+            root = work / "files"
+            root.mkdir()
+            with peer(paramiko.RSAKey.generate(2048), (), root=root) as server:
+                reference_winscp_encryption(args.net_exe, work, server, args.winscp_exe)
+        return
     with tempfile.TemporaryDirectory(prefix="arco-native-sftp-") as fixture:
         work = Path(fixture).resolve()
         root = work / "files"
@@ -1929,6 +2343,8 @@ def main():
                 print("Application reference passed: recursive search and bidirectional SFTP and SCP sync")
             if args.net_exe:
                 reference_script(args.net_exe, work, root, environment)
+                reference_winscp_encryption(args.net_exe, work, server, args.winscp_exe)
+                reference_tree_resume(args.net_exe, work, server)
                 reference_unix_metadata(args.net_exe, work, server, "sftp")
                 reference_unix_metadata(args.net_exe, work, scp, "scp")
                 reference_transfer_names(args.net_exe, work, server, environment)

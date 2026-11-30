@@ -2,7 +2,7 @@ use super::{
     MAX_OBJECT, PART, child, coordinates, escape_xml, etag, http, stage_part, text, verify_local,
 };
 use crate::ftp::{
-    DownloadPhase, DownloadProgress, Security, Session, TransferMode, Url, check_cancel,
+    DownloadPhase, DownloadProgress, Security, Session, SyncUpload, Url, check_cancel,
     invalid_input,
 };
 use serde::{Deserialize, Serialize};
@@ -364,8 +364,21 @@ impl Session {
         source: &Path,
         name: &str,
         cancel: &AtomicBool,
+        progress: impl FnMut(DownloadProgress),
+    ) -> io::Result<()> {
+        self.upload_s3_resuming_checked(directory, source, name, cancel, || Ok(()), progress)
+    }
+
+    pub fn upload_s3_resuming_checked(
+        &self,
+        directory: &Url,
+        source: &Path,
+        name: &str,
+        cancel: &AtomicBool,
+        before_publish: impl FnOnce() -> io::Result<()>,
         mut progress: impl FnMut(DownloadProgress),
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         let url = self.s3_draft_target(directory, name)?;
         let mut options = OpenOptions::new();
         options.read(true);
@@ -390,7 +403,18 @@ impl Session {
             return Err(source_changed());
         }
         if size <= PART {
-            self.upload_with_mode(directory, source, name, false, TransferMode::Binary, cancel)?;
+            self.upload_sync(
+                directory,
+                SyncUpload {
+                    source,
+                    name,
+                    expected: None,
+                    size,
+                    modified_utc: None,
+                },
+                before_publish,
+                cancel,
+            )?;
             progress(DownloadProgress {
                 received: size,
                 total: Some(size),
@@ -451,6 +475,7 @@ impl Session {
             .map(Option::as_deref)
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| invalid_input("Ein bestätigter S3-Multipart-Teil fehlt."))?;
+        before_publish()?;
         multipart.complete(tags, ("If-None-Match", "*"), cancel)?;
         draft.remove().map_err(|error| io::Error::other(format!(
             "Das S3-Objekt wurde veröffentlicht. Die lokale Upload-Quittung konnte nicht entfernt werden. {error}"

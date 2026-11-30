@@ -100,7 +100,7 @@ impl Rate {
             .map_or(maximum, |rate| maximum.min((rate / 4).max(1) as usize))
     }
 
-    fn delay(&mut self, transferred: u64, now: Instant) -> Duration {
+    pub(super) fn delay(&mut self, transferred: u64, now: Instant) -> Duration {
         let rate = self.bytes_per_second();
         if rate != self.active {
             self.started = now;
@@ -116,12 +116,16 @@ impl Rate {
         expected.saturating_sub(now.duration_since(self.started))
     }
 
+    pub(super) fn record(&mut self, transferred: u64) {
+        self.completed = transferred;
+    }
+
     pub(super) fn wait(&mut self, transferred: u64, cancel: &AtomicBool) -> io::Result<()> {
         loop {
             check_cancel(cancel)?;
             let remaining = self.delay(transferred, Instant::now());
             if remaining.is_zero() {
-                self.completed = transferred;
+                self.record(transferred);
                 return Ok(());
             }
             std::thread::sleep(remaining.min(Duration::from_millis(75)));
@@ -137,7 +141,7 @@ impl Rate {
             check_cancel(cancel)?;
             let remaining = self.delay(transferred, Instant::now());
             if remaining.is_zero() {
-                self.completed = transferred;
+                self.record(transferred);
                 return Ok(());
             }
             tokio::time::sleep(remaining.min(Duration::from_millis(75))).await;
@@ -248,6 +252,68 @@ pub(super) mod tests {
         let listing = session.list_sync(directory, &cancel).unwrap();
         session
             .delete_sync_entry(directory, listing.regular_file(name).unwrap(), &cancel)
+            .unwrap();
+    }
+
+    pub(in crate::ftp) fn check_live_upload(session: &Session, directory: &Url, size: usize) {
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("source");
+        let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &payload).unwrap();
+        let limit = TransferLimit::default();
+        let cancel = AtomicBool::new(false);
+        let upload = session.with_transfer_limit(limit.clone());
+        let name = "arco-live-upload.bin";
+        let rate = (size / (16 * 1024)).max(8) as u32;
+        limit.set_override_kib(Some(rate)).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| upload.upload(directory, &source, name, false, &cancel));
+            std::thread::sleep(Duration::from_millis(850));
+            if worker.is_finished() {
+                panic!(
+                    "upload finished before changing the limit: {:?}",
+                    worker.join().unwrap()
+                );
+            }
+            let changed = Instant::now();
+            limit.set_override_kib(Some(0)).unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(
+                changed.elapsed() < Duration::from_secs(8),
+                "the upload retained its initial limit"
+            );
+        });
+        let target = work.path().join("download");
+        session.download(directory, name, &target, &cancel).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), payload);
+        let before = session.list_sync(directory, &cancel).unwrap();
+
+        limit.set_override_kib(Some(rate)).unwrap();
+        let aborted = "arco-live-aborted.bin";
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| upload.upload(directory, &source, aborted, false, &cancel));
+            std::thread::sleep(Duration::from_millis(850));
+            assert!(!worker.is_finished());
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+        });
+        cancel.store(false, Ordering::Relaxed);
+        let after = session.list_sync(directory, &cancel).unwrap();
+        let names = |listing: &crate::ftp::Listing| {
+            let mut names: Vec<_> = listing
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(names(&before), names(&after));
+        session
+            .delete_sync_entry(directory, after.regular_file(name).unwrap(), &cancel)
             .unwrap();
     }
 }

@@ -138,9 +138,12 @@ pub(super) fn search_remote(
 
 pub(super) fn read_panel(
     location: &FtpLocation,
+    refresh: bool,
     cancel: &AtomicBool,
 ) -> io::Result<LoadedDirectory> {
-    let listing = location.session.list(&location.directory, cancel)?;
+    let listing = location
+        .session
+        .list_for_navigation(&location.directory, refresh, cancel)?;
     let mut directory = Directory {
         entries: Vec::new(),
         errors: Vec::new(),
@@ -1260,6 +1263,11 @@ impl App {
             .ok_or_else(|| io::Error::other("Wähle ein FTP- oder SFTP-Dateifenster."))?;
         let session = &ftp.location.session;
         let directory = &ftp.location.directory;
+        if as_url && session.is_winscp_encrypted() {
+            return Err(io::Error::other(
+                "Sitzungs-URLs benötigen die normale SFTP-Ansicht.",
+            ));
+        }
         let mut addresses = tab
             .selected_paths()
             .iter()
@@ -1584,6 +1592,14 @@ impl App {
                 return Ok(location.at(directory));
             }
             if value.starts_with('/') {
+                if location.session.is_winscp_encrypted() {
+                    let directory = if value == "/" {
+                        location.session.initial_directory()
+                    } else {
+                        location.session.directory(value)?
+                    };
+                    return Ok(location.at(directory));
+                }
                 location.directory = location.session.directory("/")?;
             }
             for part in value.split('/').filter(|part| !part.is_empty()) {
@@ -1661,10 +1677,11 @@ impl App {
         let description =
             super::JobDescription::new(crate::OperationKind::Ftp, name.clone(), String::new());
         self.start_operation_job("Linkziel öffnen …", false, description, move |job| {
-            let target =
-                location
-                    .session
-                    .resolve_remote_link(&location.directory, &name, &job.cancel)?;
+            let target = location.session.resolve_remote_link_for_navigation(
+                &location.directory,
+                &name,
+                &job.cancel,
+            )?;
             Ok(Outcome::RemoteLinkResolved {
                 side,
                 request,

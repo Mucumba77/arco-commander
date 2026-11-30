@@ -1,7 +1,7 @@
 use super::{Attrs, Wire, path};
 use crate::ftp::{
-    DownloadPhase, DownloadProgress, Session, Url, check_cancel, invalid_input,
-    resume::retry_transfer,
+    DownloadPhase, DownloadProgress, Entry, Session, Url, check_cancel, invalid_input,
+    resume::retry_transfer, sync::Publication,
 };
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -10,6 +10,13 @@ use std::sync::atomic::AtomicBool;
 
 const CHUNK: usize = 32 * 1024;
 
+#[derive(Clone, Copy)]
+pub(in crate::ftp) struct ResumeReplacement<'a> {
+    pub previous: &'a Entry,
+    pub operation: &'a str,
+    pub revision: [u8; 32],
+}
+
 impl Session {
     pub fn upload_sftp_resuming(
         &self,
@@ -17,11 +24,81 @@ impl Session {
         source: &Path,
         name: &str,
         cancel: &AtomicBool,
+        progress: impl FnMut(DownloadProgress),
+    ) -> io::Result<()> {
+        self.upload_sftp_resuming_checked(directory, source, name, cancel, || Ok(()), progress)
+    }
+
+    pub fn upload_sftp_resuming_checked(
+        &self,
+        directory: &Url,
+        source: &Path,
+        name: &str,
+        cancel: &AtomicBool,
+        before_publish: impl Fn() -> io::Result<()>,
         mut progress: impl FnMut(DownloadProgress),
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         if !self.is_sftp() {
             return Err(invalid_input("Dieser fortsetzbare Upload benötigt SFTP."));
         }
+        if let Some(view) = &self.winscp_crypto {
+            return view.upload_resuming(
+                self,
+                directory,
+                source,
+                name,
+                false,
+                cancel,
+                &before_publish,
+                &mut progress,
+            );
+        }
+        self.upload_sftp_resuming_inner(
+            directory,
+            source,
+            name,
+            None,
+            cancel,
+            &before_publish,
+            &mut progress,
+        )
+    }
+
+    pub fn upload_sftp_resuming_overwrite(
+        &self,
+        directory: &Url,
+        source: &Path,
+        name: &str,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(DownloadProgress),
+    ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
+        let view = self.winscp_crypto.as_ref().ok_or_else(|| {
+            invalid_input("Fortsetzbares Überschreiben benötigt die verschlüsselte SFTP-Ansicht.")
+        })?;
+        view.upload_resuming(
+            self,
+            directory,
+            source,
+            name,
+            true,
+            cancel,
+            &|| Ok(()),
+            &mut progress,
+        )
+    }
+
+    pub(in crate::ftp) fn upload_sftp_resuming_inner(
+        &self,
+        directory: &Url,
+        source: &Path,
+        name: &str,
+        replacement: Option<ResumeReplacement<'_>>,
+        cancel: &AtomicBool,
+        before_publish: &dyn Fn() -> io::Result<()>,
+        progress: &mut impl FnMut(DownloadProgress),
+    ) -> io::Result<()> {
         let destination = self.file(directory, name)?;
         let mut options = OpenOptions::new();
         options.read(true);
@@ -39,18 +116,33 @@ impl Session {
         let modified = original.modified()?;
         let digest = local_digest(&mut source, cancel)?;
         let mut identity = blake3::Hasher::new();
-        identity.update(destination.as_str().as_bytes());
+        identity.update(
+            replacement
+                .map_or(destination.as_str(), |_| directory.as_str())
+                .as_bytes(),
+        );
         identity.update(&[0]);
         identity.update(self.connection.user.as_bytes());
         identity.update(self.sftp_fingerprint()?.as_bytes());
-        identity.update(digest.as_bytes());
+        if let Some(replacement) = replacement {
+            identity.update(b"replace\0");
+            identity.update(replacement.operation.as_bytes());
+        } else {
+            identity.update(digest.as_bytes());
+        }
         let hex = identity.finalize().to_hex();
         let partial_name = format!(".arco-{}.filepart", &hex[..32]);
         let partial = path(&self.file(directory, &partial_name)?)?;
+        let receipt = replacement
+            .map(|_| self.file(directory, &format!("{partial_name}.base")))
+            .transpose()?;
+        let receipt_path = receipt.as_ref().map(path).transpose()?;
         let destination = path(&destination)?;
-        retry_transfer(cancel, &mut progress, |progress| {
+        retry_transfer(cancel, progress, |progress| {
             self.sftp_operation(cancel, |wire| {
-                require_new(wire, &destination)?;
+                if replacement.is_none() {
+                    require_new(wire, &destination)?;
+                }
                 let existing = match wire.lstat(&partial) {
                     Ok(attrs) if attrs.directory() == Some(false) => Some(attrs.size
                         .filter(|offset| *offset <= size)
@@ -59,6 +151,9 @@ impl Session {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                     Err(error) => return Err(error),
                 };
+                if let Some((replacement, receipt)) = replacement.zip(receipt_path.as_deref()) {
+                    verify_revision(wire, receipt, existing.is_some(), &replacement.revision, cancel)?;
+                }
                 let handle = if let Some(offset) = existing {
                     source.seek(SeekFrom::Start(0))?;
                     let prefix = local_digest(&mut source.by_ref().take(offset), cancel)?;
@@ -88,7 +183,12 @@ impl Session {
                     Ok(())
                 })();
                 let closed = wire.close(&handle);
-                result.and(closed)?;
+                result.and(closed)
+            })?;
+            if replacement.is_none() {
+                before_publish()?;
+            }
+            self.sftp_operation(cancel, |wire| {
                 progress(DownloadProgress { received: size, total: Some(size), phase: DownloadPhase::Verifying });
                 if compare_remote(wire, &partial, size, cancel)? != digest
                     || source.metadata()?.len() != size || source.metadata()?.modified()? != modified {
@@ -105,12 +205,68 @@ impl Session {
                     })?;
                 }
                 check_cancel(cancel)?;
+                if replacement.is_some() {
+                    return Ok(());
+                }
                 require_new(wire, &destination)?;
                 wire.rename(&partial, &destination).map_err(|error| {
                     io::Error::other(format!("SFTP-Datei konnte nicht sicher veröffentlicht werden. Teildatei oder Ziel prüfen. {error}"))
                 })
             })
-        })
+        })?;
+        if let Some(replacement) = replacement {
+            before_publish()?;
+            self.publish_sync_stage(
+                directory,
+                &partial_name,
+                Publication {
+                    name,
+                    expected: Some(replacement.previous),
+                    size,
+                    modified_utc: None,
+                },
+                cancel,
+            )?;
+            if let Some(receipt) = receipt {
+                let _ = self.sftp_remove(&receipt, false, &AtomicBool::new(false));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_revision(
+    wire: &mut Wire,
+    receipt: &str,
+    has_partial: bool,
+    revision: &[u8; 32],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let changed = || {
+        io::Error::other(
+            "Die vorhandene Serverdatei stimmt nicht mehr mit dem fortsetzbaren Überschreibauftrag überein.",
+        )
+    };
+    match wire.lstat(receipt) {
+        Ok(attrs)
+            if attrs.directory() == Some(false) && attrs.size == Some(revision.len() as u64) =>
+        {
+            if compare_remote(wire, receipt, revision.len() as u64, cancel)?
+                == blake3::hash(revision)
+            {
+                Ok(())
+            } else {
+                Err(changed())
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !has_partial => {
+            let handle = wire.open(receipt, true)?;
+            let saved = wire.write(&handle, 0, revision);
+            let closed = wire.close(&handle);
+            saved.and(closed)
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Err(changed()),
     }
 }
 

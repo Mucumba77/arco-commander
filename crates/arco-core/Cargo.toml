@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+aes = { version = "0.9", features = ["zeroize"] }
 age = { version = "0.11.5", default-features = false }
 base64 = "0.22"
 blake3 = "1"
@@ -14,6 +15,7 @@ cab = "=0.6.0"
 delharc = { version = "=0.7.0", features = ["lhx"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
+ctr = { version = "0.10", features = ["zeroize"] }
 encoding_rs = "0.8"
 filetime = "0.2"
 globset = "0.4"

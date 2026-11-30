@@ -100,6 +100,9 @@ impl Session {
         helper: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        if self.is_winscp_encrypted() && directory.is_some() {
+            return Err(crate::ftp::winscp_crypto::unsupported());
+        }
         let timeout = self
             .connection
             .ssh

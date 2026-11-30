@@ -508,6 +508,8 @@ Suche abgebrochen	Recherche annulée
 Dateiname und Inhalt	Nom et contenu du fichier
 Größe, Datum und Attribute	Taille, date et attributs
 Suchorte	Emplacements de recherche
+Nur markierte Dateien und Ordner durchsuchen	Rechercher uniquement dans les fichiers et dossiers sélectionnés
+Je Zeile ein relativer Archivpfad. Leer sucht ab dem geöffneten Archivordner.	Saisissez un chemin relatif dans l’archive par ligne. Laissez vide pour rechercher à partir du dossier ouvert dans l’archive.
 WDX-Feldbedingungen	Conditions des champs WDX
 Mindestens Bytes	Nombre minimum d’octets
 Höchstens Bytes	Nombre maximum d’octets
@@ -1395,6 +1397,14 @@ SSH-Zeitlimit in Sekunden	Délai SSH en secondes
 Keepalive in Sekunden	Maintien de connexion en secondes
 Direkte SSH-Verbindung	Connexion SSH directe
 SSH-Sprungserver anmelden	Connexion au serveur de rebond SSH
+SSH-Sprungserver	Serveur de rebond SSH
+SSH-Benutzernamen ergänzen	Ajouter un nom d’utilisateur SSH
+Das zugehörige Zielprofil wird übersprungen.	Le profil de destination associé est ignoré.
+Ungültiger SSH-Sprungserver in OpenSSH ProxyJump.	Serveur de rebond SSH invalide dans la directive OpenSSH ProxyJump.
+Ein OpenSSH-ProxyCommand muss manuell eingerichtet werden.	La directive OpenSSH ProxyCommand doit être configurée manuellement.
+Dieser WinSCP-SSH-Tunnel muss manuell eingerichtet werden.	Ce tunnel SSH WinSCP doit être configuré manuellement.
+Der WinSCP-SSH-Tunnel enthält keine gültige Serveradresse.	Le tunnel SSH WinSCP ne contient aucune adresse de serveur valide.
+Der Import mit SSH-Sprungservern überschreitet 2000 Profile.	L’import avec les serveurs de rebond SSH dépasse 2 000 profils.
 Das ausgewählte SSH-Sprungprofil fehlt.	Le profil du serveur de rebond SSH sélectionné est introuvable.
 Die SSH-Sprungserverkette enthält einen Kreis.	La chaîne de serveurs de rebond SSH contient une boucle.
 Die SSH-Sprungserverkette darf höchstens acht Server enthalten.	La chaîne SSH peut comporter jusqu’à huit serveurs de rebond.
@@ -1822,16 +1832,44 @@ Der Pfad liegt außerhalb der gekoppelten Startordner.	Le chemin se trouve hors 
 Der Gegenordner kann auf diesem Dateisystem nicht geöffnet werden.	Le dossier correspondant ne peut pas être ouvert sur ce système de fichiers.
 Gekoppelten Ordner anlegen	Créer le dossier correspondant
 Die gekoppelten Dateifenster wurden inzwischen gewechselt.	Les panneaux de fichiers liés ont changé.
-Datei verschlüsselt hochladen	Envoyer un fichier chiffré
-Datei verschlüsselt hochladen …	Envoyer un fichier chiffré…
-Datei entschlüsselt herunterladen	Télécharger et déchiffrer un fichier
-Datei entschlüsselt herunterladen …	Télécharger et déchiffrer un fichier…
-Wähle eine einzelne lokale Datei.	Sélectionnez un seul fichier local.
+Datei oder Ordner verschlüsselt hochladen	Chiffrer et envoyer un fichier ou un dossier
+WinSCP-verschlüsselten Ordner öffnen	Ouvrir un dossier chiffré par WinSCP
+WinSCP-verschlüsselten Ordner öffnen …	Ouvrir un dossier chiffré par WinSCP…
+Verschlüsselte Ansicht verlassen	Quitter la vue chiffrée
+SFTP · Verschlüsselte Ansicht	SFTP · Vue chiffrée
+Öffne zuerst einen SFTP-Serverordner.	Ouvrez d’abord un dossier sur un serveur SFTP.
+Die verschlüsselte Ansicht ist bereits aktiv.	La vue chiffrée est déjà active.
+Der aktuelle SFTP-Ordner wird mit dem eingegebenen Dateischlüssel geöffnet. Neue Dateien und Ordner werden in dieser Ansicht verschlüsselt.	Le dossier SFTP actuel s’ouvre avec la clé fournie. Les nouveaux fichiers et dossiers sont chiffrés dans cette vue.
+Dateischlüssel mit 64 Hexadezimalzeichen	Clé de fichier à 64 caractères hexadécimaux
+Entschlüsselte Ansicht öffnen	Ouvrir la vue déchiffrée
+Die verschlüsselte Ansicht ist nur in einem SFTP-Dateifenster verfügbar.	La vue chiffrée est disponible uniquement dans un panneau SFTP.
+Sitzungs-URLs benötigen die normale SFTP-Ansicht.	Les URL de session nécessitent la vue SFTP standard.
+Der WinSCP-Dateischlüssel benötigt genau 64 Hexadezimalzeichen.	La clé de fichier WinSCP exige exactement 64 caractères hexadécimaux.
+Der WinSCP-Schlüssel oder das verschlüsselte Format ist ungültig.	La clé WinSCP ou le format chiffré est invalide.
+Diese SFTP-Funktion steht in verschlüsselten Serverordnern nicht zur Verfügung.	Cette fonction SFTP est indisponible dans les dossiers chiffrés du serveur.
+Verschlüsselte Serverordner benötigen eine normale SFTP-Sitzung.	Les dossiers chiffrés du serveur nécessitent une session SFTP standard.
+Verschlüsselte Einträge benötigen reguläre Dateien oder Ordner.	Les entrées chiffrées doivent être des fichiers ou des dossiers ordinaires.
+Mehrdeutige Namen im verschlüsselten Serverordner.	Noms ambigus dans le dossier chiffré du serveur.
+Der Pfad liegt außerhalb des verschlüsselten Serverordners.	Le chemin se trouve hors du dossier chiffré du serveur.
+Das Serverlink-Ziel liegt außerhalb des verschlüsselten Serverordners.	Le lien pointe hors du dossier chiffré du serveur.
+Der verschlüsselte Serverordner wurde geändert.	Le dossier chiffré du serveur a changé.
+Die verschlüsselte Teildatei hat sich geändert.	Le fichier partiel chiffré a changé.
+Der Papierkorbeintrag wurde inzwischen geändert.	L’élément de la corbeille a changé.
+Der Eintrag fehlt im verschlüsselten Serverordner.	L’entrée est introuvable dans le dossier chiffré du serveur.
+Der Eintrag im verschlüsselten Serverordner wurde geändert.	L’entrée du dossier chiffré du serveur a changé.
+Das Ziel im verschlüsselten Serverordner wurde geändert.	La destination dans le dossier chiffré du serveur a changé.
+Die entschlüsselte Dateigröße weicht vom Servereintrag ab.	La taille du fichier déchiffré diffère de celle indiquée par le serveur.
+Der verschlüsselte Name überschreitet 255 Bytes.	Le nom chiffré dépasse 255 octets.
+Die Endung .aesctr.enc ist für verschlüsselte Servereinträge reserviert.	L’extension .aesctr.enc est réservée aux entrées chiffrées du serveur.
+Datei oder Ordner verschlüsselt hochladen …	Chiffrer et envoyer un fichier ou un dossier…
+Paket herunterladen und entschlüsseln	Télécharger et déchiffrer le paquet
+Paket herunterladen und entschlüsseln …	Télécharger et déchiffrer le paquet…
+Wähle eine lokale Datei oder einen Ordner.	Sélectionnez un fichier ou un dossier local.
+Wähle ein verschlüsseltes Paket im Serverfenster.	Sélectionnez un paquet chiffré dans le panneau serveur.
 Öffne im Gegenfenster den Zielordner auf dem Server.	Ouvrez le dossier distant de destination dans le panneau opposé.
 Passphrase (mindestens zwölf Zeichen)	Phrase secrète (douze caractères minimum)
 Passphrase wiederholen	Répéter la phrase secrète
 Verschlüsseln und hochladen	Chiffrer et envoyer
-Wähle ein verschlüsseltes Dateipaket im Serverfenster.	Sélectionnez un paquet chiffré dans le panneau serveur.
 Öffne im Gegenfenster den lokalen Zielordner.	Ouvrez le dossier local de destination dans le panneau opposé.
 Passphrase	Phrase secrète
 Herunterladen und entschlüsseln	Télécharger et déchiffrer
@@ -1839,9 +1877,12 @@ Die Passphrasen stimmen nicht überein.	Les phrases secrètes ne correspondent p
 Verwende mindestens zwölf Zeichen und keine Steuerzeichen (maximal 1024 Bytes).	Utilisez au moins douze caractères sans caractères de contrôle (1024 octets maximum).
 Gib eine gültige Passphrase ein.	Saisissez une phrase secrète valide.
 Datei lokal verschlüsseln	Chiffrer le fichier localement
+Ordner lokal verschlüsseln	Chiffrer le dossier localement
+Paket lokal entschlüsseln und prüfen	Déchiffrer et vérifier le paquet localement
+Das entschlüsselte Paket muss eine Datei oder genau einen gültigen Ordnerbaum enthalten.	Le paquet déchiffré doit contenir un fichier ou une seule arborescence valide.
+Der verschlüsselte Ordnerbaum überschreitet die Verzeichnis- oder Eintragsgrenze.	L’arborescence chiffrée dépasse la limite de dossiers ou d’entrées.
 Verschlüsseltes Paket hochladen	Envoyer le paquet chiffré
 Verschlüsseltes Paket herunterladen	Télécharger le paquet chiffré
-Datei lokal entschlüsseln und prüfen	Déchiffrer et vérifier le fichier localement
 Passphrase oder verschlüsseltes Dateipaket ungültig.	Phrase secrète ou paquet chiffré invalide.
 Verschlüsselt hochgeladen	Fichier chiffré envoyé
 Entschlüsselt gespeichert	Fichier déchiffré enregistré
@@ -1935,3 +1976,14 @@ Zielnamen	Noms de destination
 Windows-Dateinamen umwandeln	Convertir les noms de fichiers Windows
 Wähle Dateien im FTP-, FTPS-, SFTP- oder SCP-Dateifenster.	Sélectionnez des fichiers dans un panneau FTP, FTPS, SFTP ou SCP.
 Der SCP-Server berechnet die Prüfsumme mit einem GNU-Prüfprogramm.	Le serveur SCP calcule la somme de contrôle avec un utilitaire GNU.
+Fortsetzbar · vorhandenes Ziel überschreiben	Reprise possible · Remplacer un fichier existant
+Fortsetzbares Überschreiben benötigt die verschlüsselte SFTP-Ansicht.	Le remplacement avec reprise nécessite la vue SFTP chiffrée.
+Fortsetzbares Überschreiben benötigt eine vorhandene reguläre Zieldatei.	Le remplacement avec reprise nécessite un fichier ordinaire existant.
+Die vorhandene Serverdatei stimmt nicht mehr mit dem fortsetzbaren Überschreibauftrag überein.	Le fichier existant sur le serveur a changé depuis le début du remplacement avec reprise.
+Der Inhalt der vorhandenen Serverdatei wurde geändert.	Le contenu du fichier existant sur le serveur a changé.
+Verzeichnis-Cache	Cache des répertoires
+Verzeichnislisten (Sekunden)	Listes de répertoires (secondes)
+Pfadauflösungen (Sekunden)	Résolution des chemins (secondes)
+0 schaltet den Cache aus. F2 lädt frisch vom Server.	0 désactive le cache. F2 recharge depuis le serveur.
+Server-Verzeichniscache leeren	Vider le cache des répertoires du serveur
+Cache-Laufzeiten müssen zwischen 0 und 3600 Sekunden liegen.	La durée de vie du cache doit être comprise entre 0 et 3600 secondes.

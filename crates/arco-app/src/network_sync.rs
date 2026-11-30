@@ -125,6 +125,7 @@ pub struct FtpPlan {
 }
 
 pub mod copy_names;
+mod resume_tree;
 pub(crate) mod sync_names;
 
 #[derive(Default)]

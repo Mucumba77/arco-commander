@@ -20,11 +20,15 @@ pub fn upload(
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Für die Quelldatei fehlt ein gültiger Name.",
+                "Für die Quelle fehlt ein gültiger Name.",
             )
         })?;
     check_transfer_mask(session, name)?;
-    phase("Datei lokal verschlüsseln");
+    phase(if files::regular_metadata(source)?.is_dir() {
+        "Ordner lokal verschlüsseln"
+    } else {
+        "Datei lokal verschlüsseln"
+    });
     let mut package = tempfile::Builder::new()
         .prefix("arco-")
         .rand_bytes(24)
@@ -66,7 +70,7 @@ pub fn download(
     let mut package = tempfile::tempfile()?;
     session.fetch_sync(directory, entry, &package, cancel)?;
     package.rewind()?;
-    phase("Datei lokal entschlüsseln und prüfen");
+    phase("Paket lokal entschlüsseln und prüfen");
     encrypted_file::unseal(package, folder, passphrase, cancel, |name| {
         check_transfer_mask(session, name)
     })

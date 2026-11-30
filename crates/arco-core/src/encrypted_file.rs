@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+mod tree;
+
 pub fn validate_passphrase(passphrase: &str, creating: bool) -> io::Result<()> {
     if passphrase.is_empty()
         || passphrase.len() > 1024
@@ -47,17 +49,32 @@ pub fn seal(
     files::check_cancel(cancel)?;
     let name = files::leaf_name(source.file_name().unwrap_or_default())?;
     let before = files::regular_metadata(source)?;
-    if !before.is_file() {
-        return Err(invalid_data("Wähle eine einzelne reguläre Datei."));
-    }
-    let input = files::open_for_read(source)?;
-    files::ensure_unchanged(source, &before)?;
     let mut recipient = age::scrypt::Recipient::new(SecretString::from(passphrase.to_owned()));
     recipient.set_work_factor(work_factor);
     let encryptor =
         age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
             .map_err(io::Error::other)?;
     let mut archive = tar::Builder::new(encryptor.wrap_output(output)?);
+    if before.is_dir() {
+        tree::seal(&mut archive, source, Path::new(name), cancel)?;
+    } else {
+        append_file(&mut archive, source, Path::new(name), &before, cancel)?;
+    }
+    files::ensure_unchanged(source, &before)?;
+    files::check_cancel(cancel)?;
+    archive.into_inner()?.finish()?;
+    Ok(())
+}
+
+fn append_file(
+    archive: &mut tar::Builder<impl Write>,
+    source: &Path,
+    name: &Path,
+    before: &std::fs::Metadata,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let input = files::open_for_read(source)?;
+    files::ensure_unchanged(source, before)?;
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
     header.set_size(before.len());
@@ -67,17 +84,14 @@ pub fn seal(
         cancel,
     }
     .take(before.len());
-    archive.append_data(&mut header, Path::new(name), &mut limited)?;
+    archive.append_data(&mut header, name, &mut limited)?;
     if limited.limit() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "Die Quelldatei wurde verkürzt.",
         ));
     }
-    files::ensure_unchanged(source, &before)?;
-    files::check_cancel(cancel)?;
-    archive.into_inner()?.finish()?;
-    Ok(())
+    files::ensure_unchanged(source, before)
 }
 
 pub fn unseal(
@@ -106,6 +120,22 @@ pub fn unseal(
     let mut archive = tar::Archive::new(reader);
     let mut entries = archive.entries()?;
     let mut entry = entries.next().transpose()?.ok_or_else(invalid_payload)?;
+    if entry.header().entry_type().is_dir() && entry.size() == 0 {
+        let bytes = entry.path_bytes();
+        let name = checked_name(bytes.strip_suffix(b"/").unwrap_or(&bytes))?;
+        allow_name(&name)?;
+        root.verify_absent(Path::new(&name))?;
+        let stage = tempfile::Builder::new()
+            .prefix(".arco-decrypt-")
+            .tempdir_in(root.path())?;
+        drop(entry);
+        tree::extract(entries, stage.path(), &name, cancel)?;
+        authenticate_end(archive.into_inner())?;
+        let target = root.checked_path(Path::new(&name))?;
+        files::check_cancel(cancel)?;
+        tree::publish(&stage.path().join(&name), &target)?;
+        return Ok(folder.join(name));
+    }
     if !entry.header().entry_type().is_file() {
         return Err(invalid_payload());
     }
@@ -129,7 +159,13 @@ pub fn unseal(
     }
     // tar stops at its first zero block. Read through age EOF to authenticate
     // the final chunk and verify the remainder of the TAR terminator.
-    let mut reader = archive.into_inner();
+    authenticate_end(archive.into_inner())?;
+    root.verify()?;
+    files::publish_checked(output, &target, None, cancel)?;
+    Ok(folder.join(name))
+}
+
+fn authenticate_end(mut reader: impl Read) -> io::Result<()> {
     let mut block = [0u8; 512];
     reader.read_exact(&mut block)?;
     loop {
@@ -142,9 +178,7 @@ pub fn unseal(
         }
         block[length..].fill(0);
     }
-    root.verify()?;
-    files::publish_checked(output, &target, None, cancel)?;
-    Ok(folder.join(name))
+    Ok(())
 }
 
 fn checked_name(bytes: &[u8]) -> io::Result<String> {
@@ -158,7 +192,9 @@ fn invalid_data(message: &str) -> io::Error {
 }
 
 fn invalid_payload() -> io::Error {
-    invalid_data("Das entschlüsselte Paket muss genau eine reguläre Datei enthalten.")
+    invalid_data(
+        "Das entschlüsselte Paket muss eine Datei oder genau einen gültigen Ordnerbaum enthalten.",
+    )
 }
 
 #[cfg(test)]
@@ -205,5 +241,47 @@ mod tests {
         assert!(unseal(&package[..], target.path(), password, &cancel, |_| Ok(())).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"existing");
         assert_eq!(target.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restores_the_complete_tree_only_after_authentication() {
+        let work = tempfile::tempdir().unwrap();
+        let name = "Ordner mit Übersicht";
+        let source = work.path().join(name);
+        let target = work.path().join("restore");
+        fs::create_dir_all(source.join("Innen/Leer")).unwrap();
+        fs::create_dir(&target).unwrap();
+        let file = "Innen/Prüfsumme.bin";
+        let data = vec![87; 150_000];
+        fs::write(source.join(file), &data).unwrap();
+        fs::write(source.join("Null.txt"), []).unwrap();
+        let cancel = AtomicBool::new(false);
+        let password = "synthetische-Testpassphrase";
+        let mut package = Vec::new();
+        seal(&source, password, &mut package, &cancel).unwrap();
+        for value in [name.as_bytes(), file.as_bytes(), &data[..128]] {
+            assert!(!package.windows(value.len()).any(|part| part == value));
+        }
+
+        assert!(unseal(&package[..], &target, "falsch", &cancel, |_| Ok(())).is_err());
+        let mut damaged = package.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(unseal(&damaged[..], &target, password, &cancel, |_| Ok(())).is_err());
+        assert_eq!(target.read_dir().unwrap().count(), 0);
+
+        let restored = unseal(&package[..], &target, password, &cancel, |original| {
+            assert_eq!(original, name);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(restored, target.join(name));
+        assert!(restored.join("Innen/Leer").is_dir());
+        assert_eq!(fs::read(restored.join(file)).unwrap(), data);
+        assert!(fs::read(restored.join("Null.txt")).unwrap().is_empty());
+        fs::write(restored.join(file), b"existing").unwrap();
+        assert!(unseal(&package[..], &target, password, &cancel, |_| Ok(())).is_err());
+        assert_eq!(fs::read(restored.join(file)).unwrap(), b"existing");
+        assert_eq!(target.read_dir().unwrap().count(), 1);
     }
 }

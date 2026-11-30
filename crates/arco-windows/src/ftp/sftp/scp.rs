@@ -31,6 +31,10 @@ impl Session {
         command: &str,
         cancel: &AtomicBool,
     ) -> io::Result<CommandOutput> {
+        let _navigation = self.navigation_mutation();
+        if self.is_winscp_encrypted() {
+            return Err(crate::ftp::winscp_crypto::unsupported());
+        }
         if !self.security().is_ssh() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -196,6 +200,7 @@ impl Session {
         cancel: &AtomicBool,
         mut progress: impl FnMut(DownloadProgress),
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         let timeout = self.scp_timeout()?;
         let mut file = File::open(source)?;
         let initial = file.metadata()?;

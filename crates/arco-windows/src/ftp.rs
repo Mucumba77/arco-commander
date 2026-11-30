@@ -15,6 +15,7 @@ mod checksums;
 #[cfg(windows)]
 mod credentials;
 mod data;
+mod directory_cache;
 #[cfg(windows)]
 mod discovery;
 #[cfg(windows)]
@@ -36,12 +37,16 @@ pub use connections::{ConnectionSlots, TransferConnections};
 #[cfg(all(test, windows))]
 mod reference;
 mod resume;
+pub use resume::FtpResumeUploads;
 mod s3;
 mod s3_credentials;
 mod sftp;
 mod sync;
+#[cfg(windows)]
+mod upload_pipe;
 mod webdav;
 mod webdav_locks;
+mod winscp_crypto;
 pub use checksums::{ChecksumAlgorithm, RemoteChecksum};
 pub use options::{
     AddressFamily, ConnectionOptions, PreferredTransferMode, TransferMode, TransferSettings,
@@ -119,6 +124,7 @@ pub struct Connection {
     security: Security,
     recycle_remote: bool,
     recycle_overwrites: bool,
+    directory_cache: arco_core::profile::NetworkDirectoryCache,
     proxy: Option<Url>,
     telnet_proxy: Option<proxy_template::Command>,
     local_proxy: Option<local_proxy::Command>,
@@ -228,6 +234,7 @@ impl Connection {
             security,
             recycle_remote: false,
             recycle_overwrites: false,
+            directory_cache: Default::default(),
             proxy: None,
             telnet_proxy: None,
             local_proxy: None,
@@ -603,6 +610,9 @@ impl Connection {
             parallel_downloads: None,
             file_workers: 1,
             configured_transfer_preset: Arc::new(Mutex::new(preset)),
+            navigation_cache: Default::default(),
+            winscp_crypto: None,
+            wire_root: None,
         };
         if session.security() == Security::S3 {
             session.load_s3_credentials()?;
@@ -637,9 +647,12 @@ pub struct Session {
     parallel_downloads: Option<connections::ParallelDownloads>,
     file_workers: usize,
     configured_transfer_preset: Arc<Mutex<Option<String>>>,
+    navigation_cache: Arc<Mutex<directory_cache::Cache>>,
+    winscp_crypto: Option<Arc<winscp_crypto::View>>,
+    wire_root: Option<Url>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Listing {
     pub entries: Vec<Entry>,
     pub format: ListFormat,
@@ -719,7 +732,13 @@ impl Session {
     }
 
     pub fn initial_directory(&self) -> Url {
-        self.connection.url.clone()
+        if let Some(view) = &self.winscp_crypto {
+            return view.root().clone();
+        }
+        self.wire_root
+            .as_ref()
+            .unwrap_or(&self.connection.url)
+            .clone()
     }
 
     pub fn username(&self) -> &str {
@@ -1071,6 +1090,7 @@ impl Session {
         mode: TransferMode,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         let url = self.file(directory, remote)?;
         if !self.security().is_ftp() {
             if mode == TransferMode::Text {
@@ -1113,6 +1133,10 @@ impl Session {
             || url.fragment().is_some()
             || (self.security() == Security::WebDav
                 && !url.path().starts_with(self.connection.url.path()))
+            || self.winscp_crypto.as_ref().is_some_and(|view| {
+                url.path() != view.root().path().trim_end_matches('/')
+                    && !url.path().starts_with(view.root().path())
+            })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1353,6 +1377,22 @@ fn run_observed(
     if let Some(native) = request.native_ftp.take() {
         return native::execute(native, arguments, output, cancel, observe);
     }
+    #[cfg(windows)]
+    let mut upload = None;
+    #[cfg(windows)]
+    let stream_upload = request.protocol == "FTP"
+        && arguments.contains(&"--upload-file")
+        && request.rate.as_ref().is_some_and(rate::Rate::adjustable);
+    #[cfg(windows)]
+    let offset = if stream_upload {
+        arguments
+            .windows(2)
+            .find(|pair| pair[0] == "--continue-at")
+            .map_or(Ok(0), |pair| pair[1].parse::<u64>())
+            .map_err(|_| invalid_input("Ungültiger FTP-Fortsetzungsoffset."))?
+    } else {
+        0
+    };
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         if *argument == "--quote" {
@@ -1369,7 +1409,29 @@ fn run_observed(
             request.config.extend_from_slice(b"quote = ");
             request.config.extend_from_slice(&encoded);
             request.config.push(b'\n');
+        } else if *argument == "--upload-file" {
+            let source = arguments
+                .next()
+                .ok_or_else(|| invalid_input("FTP-Quelldatei fehlt."))?;
+            #[cfg(windows)]
+            if stream_upload && let Some(rate) = request.rate.take() {
+                let pipe = upload_pipe::UploadPipe::new(Path::new(source), offset, rate)?;
+                request.command.args(["--upload-file", pipe.path()]);
+                upload = Some(pipe);
+                continue;
+            }
+            request.command.args(["--upload-file", source]);
         } else {
+            #[cfg(windows)]
+            if stream_upload && *argument == "--continue-at" {
+                arguments.next();
+                if offset > 0 {
+                    // resume.rs already matched the server prefix. The pipe
+                    // starts at that offset, so curl only needs to append.
+                    request.command.arg("--append");
+                }
+                continue;
+            }
             request.command.arg(argument);
         }
     }
@@ -1397,10 +1459,12 @@ fn run_observed(
         let _ = child.wait();
         return Err(error);
     }
-    let stop_reading = AtomicBool::new(false);
+    let stop_io = AtomicBool::new(false);
     let (status, output, error) = std::thread::scope(|scope| {
         let rate = request.rate.take();
-        let stop = &stop_reading;
+        let stop = &stop_io;
+        #[cfg(windows)]
+        let upload = upload.map(|pipe| scope.spawn(move || pipe.send(stop)));
         let output = child.stdout.take().map(|stdout| {
             scope.spawn(move || match (streamed_file, rate) {
                 (Some(file), Some(rate)) => rate::copy_output(stdout, file, rate, stop),
@@ -1424,9 +1488,18 @@ fn run_observed(
             }
         })();
         if result.is_err() {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = child.kill();
             let _ = child.wait();
+        }
+        stop.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(writer) = upload {
+            let written = writer
+                .join()
+                .map_err(|_| io::Error::other("Die FTP-Upload-Pipe wurde unerwartet beendet."));
+            if result.as_ref().is_ok_and(|status| status.success()) {
+                written??;
+            }
         }
         let output = output
             .map(|reader| {

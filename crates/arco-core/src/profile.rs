@@ -2910,6 +2910,8 @@ impl FtpTransfer {
     }
 }
 
+pub const MAX_SSH_JUMPS: usize = 8;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FtpProfile {
@@ -2920,6 +2922,8 @@ pub struct FtpProfile {
     pub recycle_remote: bool,
     pub recycle_overwrites: bool,
     pub synchronize_browsing: bool,
+    #[serde(skip_serializing_if = "NetworkDirectoryCache::disabled")]
+    pub directory_cache: NetworkDirectoryCache,
     pub security: FtpSecurity,
     pub proxy: String,
     pub telnet_proxy_command: String,
@@ -2982,6 +2986,31 @@ pub struct FtpProfile {
     pub local_directory: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkDirectoryCache {
+    pub listing_seconds: u32,
+    pub path_seconds: u32,
+}
+
+impl NetworkDirectoryCache {
+    pub const MAX_SECONDS: u32 = 3600;
+
+    pub fn disabled(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(self) -> io::Result<()> {
+        if self.listing_seconds.max(self.path_seconds) > Self::MAX_SECONDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cache-Laufzeiten müssen zwischen 0 und 3600 Sekunden liegen.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

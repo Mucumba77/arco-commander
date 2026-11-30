@@ -307,7 +307,9 @@ impl Panel {
                             })
                         }
                         Location::Ftp(ftp) => {
-                            if let Some(profile) = ftp.profile {
+                            if let Some(profile) = ftp.profile
+                                && !ftp.session.is_winscp_encrypted()
+                            {
                                 options.virtual_tab = Some(VirtualTab::Ftp {
                                     profile,
                                     url: Some(ftp.directory.into()),
@@ -579,6 +581,9 @@ impl Tab {
                 ftp::ListFormat::List => "FTP · LIST",
                 ftp::ListFormat::Names => tr("FTP · Namensliste"),
                 ftp::ListFormat::HttpForward => "FTP · HTTP-Forward",
+                ftp::ListFormat::Sftp if ftp.location.session.is_winscp_encrypted() => {
+                    tr("SFTP · Verschlüsselte Ansicht")
+                }
                 ftp::ListFormat::Sftp => "SFTP · SSH",
                 ftp::ListFormat::Scp => "SCP · SSH",
                 ftp::ListFormat::WebDav => "WebDAV",

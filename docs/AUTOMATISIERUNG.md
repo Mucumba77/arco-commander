@@ -12,7 +12,7 @@ lcd "C:\Arco Jobs"
 lls "*.csv"
 ```
 
-Nach `open` listet `ls` den aktuellen Serverordner. `dir` ist ein Alias. Gib optional einen Ordner oder eine Dateimaske im letzten Pfadteil an, etwa `ls "/export/2026/*.csv"`. `option failonnomatch on` behandelt eine Maske ohne Treffer als Skriptfehler. [WinSCP ls](https://winscp.net/eng/docs/scriptcommand_ls)
+Nach `open` listet `ls` den aktuellen Serverordner. `dir` ist ein Alias. Gib optional einen Ordner oder eine Dateimaske im letzten Pfadteil an, etwa `ls "/export/2026/*.csv"`. `option failonnomatch on` behandelt Masken ohne Treffer bei `ls` und `lls` als Skriptfehler. `option failonnomatch` liest den aktuellen Wert. `option` gibt die verfügbaren Optionen mit ihren aktuellen Werten aus. [WinSCP ls](https://winscp.net/eng/docs/scriptcommand_ls) · [WinSCP option](https://winscp.net/eng/docs/scriptcommand_option)
 
 `checksum [ALGORITHMUS] SERVERDATEI` liefert `checksum`, `algorithm` und `name` als JSON. Der Pfad kann relativ zum aktuellen Serverordner oder absolut sein. FTP und FTPS verwenden ein vom Server bereitgestelltes Verfahren. SFTP nutzt die Servererweiterung `check-file-name` oder liest die Datei und berechnet den Hash beim Empfang. SCP nutzt GNU-Prüfprogramme am Server. Ohne Algorithmus wählt Arco das Verfahren. [WinSCP checksum](https://winscp.net/eng/docs/scriptcommand_checksum)
 
@@ -34,15 +34,32 @@ In Vorlagen liefern `!@` den Host, `!U` den Benutzernamen, `!#` den Port, `!N` d
 
 ## Verschlüsselte Dateitransfers
 
-`put-encrypted LOKALE_DATEI VARIABLENNAME` lädt ein Paket mit verschlüsseltem Inhalt und Namen hoch. Das JSON-Ergebnis enthält den generierten Servernamen unter `uploaded`. `get-encrypted SERVERPAKET VARIABLENNAME [LOKALER_ZIELORDNER]` stellt die geprüfte Originaldatei im vorhandenen Zielordner wieder her. Ohne Zielangabe verwendet Arco den aktuellen lokalen Ordner.
+`put-encrypted LOKALER_PFAD VARIABLENNAME` verpackt eine Datei oder einen Ordnerbaum samt Namen in einem verschlüsselten Paket. Das JSON-Ergebnis enthält den zufälligen Servernamen unter `uploaded`. `get-encrypted SERVERPAKET VARIABLENNAME [LOKALER_ZIELORDNER]` stellt den ursprünglichen Eintrag im vorhandenen Zielordner wieder her. Ohne Zielangabe verwendet Arco den aktuellen lokalen Ordner.
 
 ```text
 open "Mein Server"
-put-encrypted "Vertraulicher Bericht.txt" ARCO_DATEIPASSPHRASE
+put-encrypted "Vertrauliche Berichte" ARCO_DATEIPASSPHRASE
 get-encrypted "arco-Beispiel.arco.age" ARCO_DATEIPASSPHRASE "C:\Arco Jobs\Wiederhergestellt"
 ```
 
 Setze die Passphrase in der Umgebung des Skriptprozesses. Im Skript stehen nur die Namen der Variablen. Die Dateipassphrase ist von der Server-Anmeldung über `--password-env` unabhängig. [Dateipakete und Wiederherstellung](SFTP.md#dateien-clientseitig-verschlüsseln)
+
+`encryption winscp VARIABLENNAME` öffnet den aktuellen SFTP-Ordner im WinSCP-Kompatibilitätsmodus. Die Umgebungsvariable enthält den Dateischlüssel mit 64 Hexadezimalzeichen. Befehle wie `cd`, `ls`, `get`, `put`, `mkdir` und `mv` verwenden die Originalnamen. `encryption off` öffnet den zuvor gewählten Stammordner wieder in der normalen Ansicht. [Verschlüsselte Serverordner](SFTP.md#verschlüsselte-serverordner-im-winscp-format)
+
+`get -resume` und `put -resume` verwenden auch in dieser Ansicht Arcos fortsetzbare Übertragungen. `ln`, `readlink` und `setlink` verwenden die entschlüsselten Ziele symbolischer Links. `trash`, `trash put` und `trash restore` arbeiten mit dem Papierkorb des geöffneten Stammordners.
+
+Mit `put -resume -overwrite "Bericht.bin" "Bericht.bin"` ersetzt du eine vorhandene reguläre Datei in der verschlüsselten SFTP-Ansicht. Wiederhole denselben Auftrag nach einer Unterbrechung. Wenn sich der bisherige Serverinhalt geändert hat, bricht Arco ab.
+
+`cd` und `ls` verwenden die im Netzwerkprofil eingestellten Cache-Laufzeiten. `refresh` leert den Cache der aktiven Sitzung und gibt die neue Liste des aktuellen Verzeichnisses aus.
+
+```text
+open "Mein SFTP-Server"
+cd "/Datensicherung"
+encryption winscp ARCO_WINSCP_DATEISCHLUESSEL
+cd "Projekt Archiv"
+get "Inventar.txt"
+encryption off
+```
 
 ## Ordner per Skript abgleichen
 
@@ -119,12 +136,18 @@ s3-delete-version -permanent -mfa-serial=GERÄT -mfa-code-env=ARCO_MFA_CODE beri
 
 ### Ordner rekursiv übertragen
 
-Ein ausdrücklich angegebener Ordner wird mitsamt Unterordnern und leeren Verzeichnissen in den gewählten Zielordner kopiert. Mit `-recursive` können auch Platzhalter Ordner auswählen. Arco verwendet den Binärmodus und berücksichtigt Profilmasken, `-filemask`, die Ignorierliste und das Durchsatzlimit. Bereits vorhandene Zielordner lassen sich ergänzen. Eine vorhandene Zieldatei beendet die Vorbereitung vor dem ersten Transfer. `-latest` und `-resume` gelten für einzelne Dateien und flache Dateilisten.
+Ein ausdrücklich angegebener Ordner wird mitsamt Unterordnern und leeren Verzeichnissen in den gewählten Zielordner kopiert. Mit `-recursive` können auch Platzhalter Ordner auswählen. Arco verwendet den Binärmodus und berücksichtigt Profilmasken, `-filemask`, die Ignorierliste und das Durchsatzlimit. Bereits vorhandene Zielordner lassen sich ergänzen. Ohne `-resume` beendet eine vorhandene Zieldatei die Vorbereitung vor dem ersten Transfer. `-latest` gilt für einzelne Dateien und flache Dateilisten.
+
+Mit `-resume` lassen sich Ordner per SFTP, FTP und FTPS hoch- und herunterladen. S3 unterstützt fortsetzbare Ordneruploads mittels Multipart-Upload. Wiederhole den Befehl nach einer Unterbrechung mit denselben Quellen und demselben Ziel. Arco prüft bereits vollständige Zieldateien per SHA-256 und meldet sie im JSON-Feld `skipped`. Falls der Server keine passende Prüfsumme liefert, liest Arco den Serverinhalt für den Vergleich. Weicht eine fertige Zieldatei ab, bricht die Vorbereitung vor dem ersten Schreibvorgang ab. Geprüfte Teildateien werden ab ihrem gespeicherten Stand fortgesetzt. Bei S3 verwendet der neue Aufruf die bestätigten Multipart-Teile und veröffentlicht das Objekt mit einer Bedingung für freie Zielnamen. [WinSCP-Wiederaufnahme](https://winscp.net/eng/docs/resume) · [Bedingtes Schreiben bei S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
+Für fortsetzbare FTP- und FTPS-Ordneruploads muss der Server MLSD und das Anhängen an bestehende Teildateien unterstützen. Arco prüft mit temporären Dateien im jeweiligen Zielordner, dass der Server das Umbenennen auf belegte Namen ablehnt. Dann überträgt Arco jede Datei zunächst unter einem eigenen Teildateinamen und veröffentlicht den geprüften Inhalt unter dem endgültigen Namen. [FTP-Standard](https://www.rfc-editor.org/info/rfc959/)
 
 ```text
 put "C:\Export\Projekt" "/Eingang/" -filemask=*.pdf
 get "/Eingang/Projekt" "C:\Ergebnisse\"
 get -recursive "/Ausgang/Projekt-*" "C:\Ergebnisse\"
+get -recursive -resume "/Ausgang/Projekt" "C:\Ergebnisse\"
+put -recursive -resume "C:\Export\Projekt" "/Eingang/"
 ```
 
 ## Ordnerüberwachung per Skript

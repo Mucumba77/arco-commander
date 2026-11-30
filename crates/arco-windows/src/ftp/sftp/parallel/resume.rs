@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, UNIX_EPOCH};
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::NamedTempFile;
 
 const CHECKPOINT_INTERVAL: u64 = 4 * 1024 * 1024;
 // Allow the longest paths the SFTP wire format accepts, including JSON escaping.
@@ -103,9 +103,10 @@ impl Session {
     pub(in crate::ftp) fn resume_sftp_segments(
         &self,
         url: &Url,
-        destination: &Path,
         legacy: &Path,
         cancel: &AtomicBool,
+        verified_checkpoint: bool,
+        publish: &dyn Fn(&Path) -> io::Result<()>,
         progress: &mut dyn FnMut(DownloadProgress),
     ) -> io::Result<bool> {
         let part = legacy.with_extension("segments.part");
@@ -113,7 +114,11 @@ impl Session {
         let has_part = exists(&part)?;
         let has_journal = exists(&journal)?;
         let settings = self.parallel_downloads.as_ref();
-        if !has_journal && !has_part && (settings.is_none() || exists(legacy)?) {
+        if !has_journal
+            && !has_part
+            && !verified_checkpoint
+            && (settings.is_none() || exists(legacy)?)
+        {
             return Ok(false);
         }
         if has_part && !has_journal {
@@ -132,7 +137,8 @@ impl Session {
                 .then(|| checkpoint_file(&part, true, false))
                 .transpose()?;
             let manifest = Manifest::load(&journal)?;
-            if manifest.version != 1 || !(2..=8).contains(&manifest.receipts.len()) {
+            let minimum = if verified_checkpoint { 1 } else { 2 };
+            if manifest.version != 1 || !(minimum..=8).contains(&manifest.receipts.len()) {
                 return Err(invalid_checkpoint());
             }
             if manifest.source != source {
@@ -156,12 +162,12 @@ impl Session {
                 });
             (file, manifest, slots)
         } else {
-            let Some(settings) = settings.filter(|settings| source.size >= settings.minimum) else {
+            let slots = settings
+                .filter(|settings| source.size >= settings.minimum)
+                .and_then(|settings| settings.connections.try_claim_up_to(7));
+            if slots.is_none() && (!verified_checkpoint || source.size == 0) {
                 return Ok(false);
-            };
-            let Some(slots) = settings.connections.try_claim_up_to(7) else {
-                return Ok(false);
-            };
+            }
             let manifest = Manifest {
                 version: 1,
                 source: source.clone(),
@@ -170,11 +176,11 @@ impl Session {
                         bytes: 0,
                         hash: *blake3::hash(b"").as_bytes()
                     };
-                    slots.count() + 1
+                    slots.as_ref().map_or(1, |slots| slots.count() + 1)
                 ],
             };
             manifest.save(&journal, true)?;
-            (checkpoint_file(&part, true, true)?, manifest, Some(slots))
+            (checkpoint_file(&part, true, true)?, manifest, slots)
         };
 
         let segments = manifest.prepare_ranges(&file, cancel)?;
@@ -212,7 +218,8 @@ impl Session {
         );
         drop(slots);
         if let Err(error) = result {
-            if error.kind() == io::ErrorKind::Interrupted
+            if verified_checkpoint
+                || error.kind() == io::ErrorKind::Interrupted
                 || crate::ftp::resume::is_retryable_transport(&error)
             {
                 manifest.snapshot(&output, &journal)?;
@@ -225,11 +232,7 @@ impl Session {
         manifest.snapshot(&output, &journal)?;
         drop(output);
         drop(file);
-        check_cancel(cancel)?;
-        if let Err(error) = TempPath::try_from_path(&part)?.persist_noclobber(destination) {
-            let _ = error.path.keep();
-            return Err(error.error);
-        }
+        publish(&part)?;
         let _ = fs::remove_file(journal);
         Ok(true)
     }

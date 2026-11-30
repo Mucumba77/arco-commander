@@ -1,5 +1,5 @@
-use super::{SESSION_LIMIT, invalid, require_sites};
-use crate::profile::{self, FtpProfile, SshAgent};
+use super::{SESSION_LIMIT, invalid, require_sites, sites_with_routes};
+use crate::profile::{self, FtpProfile, MAX_SSH_JUMPS, SshAgent};
 use crate::ssh_host_keys::HostKeyPins;
 use crate::winscp::{self, ImportedSite};
 use base64::{
@@ -10,17 +10,33 @@ use globset::{GlobBuilder, GlobMatcher};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::{fs, io};
 use url::Url;
 
 pub fn read_openssh(path: &Path) -> io::Result<Vec<ImportedSite>> {
+    let path = std::path::absolute(path)?;
     let keys = match KnownHosts::read(&path.with_file_name("known_hosts")) {
         Ok(keys) => keys,
         Err(error) if error.kind() == io::ErrorKind::NotFound => KnownHosts::default(),
         Err(error) => return Err(error),
     };
-    parse_config(&profile::read_tc_text(path)?, &keys)
+    let folder = path
+        .parent()
+        .ok_or_else(|| invalid("Der OpenSSH-Ordner fehlt."))?;
+    let mut graph = Config::default();
+    let mut stack = vec![path.canonicalize()?];
+    graph.read(
+        &profile::read_tc_text(&path)?,
+        &[],
+        Some(&IncludeRoot {
+            folder,
+            canonical: folder.canonicalize()?,
+        }),
+        &mut stack,
+    )?;
+    graph.sites(&keys)
 }
 
 #[derive(Default)]
@@ -162,16 +178,17 @@ fn known_host_matches(list: &str, identity: &str) -> bool {
         && !list.split(',').any(|pattern| pattern.starts_with('!'))
 }
 
-#[derive(Default)]
+type HostPatterns = Arc<[(bool, GlobMatcher)]>;
+
 struct Section {
-    patterns: Vec<(bool, GlobMatcher)>,
+    conditions: Vec<HostPatterns>,
     fields: Vec<(String, String)>,
 }
 
-impl Section {
-    fn matches(&self, alias: &str) -> bool {
-        let mut matched = self.patterns.is_empty();
-        for (excluded, pattern) in &self.patterns {
+fn matches(conditions: &[HostPatterns], alias: &str) -> bool {
+    conditions.iter().all(|patterns| {
+        let mut matched = false;
+        for (excluded, pattern) in patterns.iter() {
             if pattern.is_match(alias) {
                 if *excluded {
                     return false;
@@ -180,80 +197,231 @@ impl Section {
             }
         }
         matched
+    })
+}
+
+#[derive(Default)]
+struct Config {
+    sections: Vec<Section>,
+    aliases: BTreeMap<String, String>,
+    lines: usize,
+    files: usize,
+}
+
+impl Config {
+    fn read(
+        &mut self,
+        text: &str,
+        inherited: &[HostPatterns],
+        root: Option<&IncludeRoot>,
+        stack: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        let mut conditions = inherited.to_vec();
+        let mut fields = Vec::new();
+        for line in text.lines() {
+            self.lines += 1;
+            if self.lines > 12_000 || line.len() > 16 * 1024 {
+                return Err(invalid(
+                    "OpenSSH erlaubt beim Import bis zu 12000 Zeilen mit jeweils höchstens 16 KiB.",
+                ));
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let key_end = trimmed
+                .find(|ch: char| ch.is_whitespace() || ch == '=')
+                .unwrap_or(trimmed.len());
+            let directive = trimmed[..key_end].to_ascii_lowercase();
+            let value = trimmed[key_end..]
+                .trim_start()
+                .trim_start_matches('=')
+                .trim_start();
+            let words = config_words(value)?;
+            if directive == "match" {
+                return Err(invalid(
+                    "OpenSSH Match braucht einen separaten Export ohne diese Anweisung.",
+                ));
+            }
+            if directive == "include" {
+                self.append(&conditions, &mut fields);
+                let root =
+                    root.ok_or_else(|| invalid("OpenSSH Include benötigt einen Importordner."))?;
+                if words.is_empty() || stack.len() >= 9 {
+                    return Err(invalid(
+                        "Ungültige oder zu tief verschachtelte OpenSSH-Include-Anweisung.",
+                    ));
+                }
+                for word in words {
+                    for path in root.expand(&word)? {
+                        if stack.contains(&path) || self.files >= 128 {
+                            return Err(invalid(
+                                "OpenSSH Include enthält einen Kreis oder zu viele Dateien.",
+                            ));
+                        }
+                        self.files += 1;
+                        let included = profile::read_tc_text(&path)?;
+                        stack.push(path);
+                        self.read(&included, &conditions, Some(root), stack)?;
+                        stack.pop();
+                    }
+                }
+                continue;
+            }
+            if directive == "host" {
+                self.append(&conditions, &mut fields);
+                conditions.truncate(inherited.len());
+                let mut patterns = Vec::new();
+                for word in words {
+                    let excluded = word.starts_with('!');
+                    let pattern = word.strip_prefix('!').unwrap_or(&word);
+                    if !pattern.contains(['*', '?']) && !excluded && matches(inherited, pattern) {
+                        self.aliases
+                            .entry(word.to_ascii_lowercase())
+                            .or_insert_with(|| word.clone());
+                    }
+                    let escaped = pattern
+                        .replace('[', "\\[")
+                        .replace(']', "\\]")
+                        .replace('{', "\\{")
+                        .replace('}', "\\}");
+                    let glob = GlobBuilder::new(&escaped)
+                        .case_insensitive(true)
+                        .build()
+                        .map_err(|_| {
+                            invalid("Ungültiges Host-Muster in der OpenSSH-Konfiguration.")
+                        })?;
+                    patterns.push((excluded, glob.compile_matcher()));
+                }
+                if patterns.is_empty() || self.aliases.len() > SESSION_LIMIT {
+                    return Err(invalid(
+                        "Ungültiger Host-Abschnitt oder mehr als 2000 OpenSSH-Profile.",
+                    ));
+                }
+                conditions.push(patterns.into());
+            } else if !words.is_empty()
+                || matches!(directive.as_str(), "proxyjump" | "proxycommand")
+            {
+                fields.push((directive, words.join(" ")));
+            }
+        }
+        self.append(&conditions, &mut fields);
+        Ok(())
+    }
+
+    fn append(&mut self, conditions: &[HostPatterns], fields: &mut Vec<(String, String)>) {
+        if !fields.is_empty() {
+            self.sections.push(Section {
+                conditions: conditions.to_vec(),
+                fields: std::mem::take(fields),
+            });
+        }
+    }
+
+    fn sites(self, keys: &KnownHosts) -> io::Result<Vec<ImportedSite>> {
+        let aliases = self
+            .aliases
+            .into_values()
+            .map(|alias| (alias, ()))
+            .collect();
+        require_sites(sites_with_routes(aliases, |alias, ()| {
+            let target = ssh_site(alias, &self.sections, keys, None)?;
+            let mut jumps = Vec::new();
+            if let Some(route) = target.jump_route()? {
+                let mut seen = BTreeSet::from([endpoint(&target.profile)]);
+                append_jumps(route, &self.sections, keys, &mut seen, &mut jumps)?;
+            }
+            Ok((target.profile, jumps))
+        }))
     }
 }
 
-fn parse_config(config: &str, keys: &KnownHosts) -> io::Result<Vec<ImportedSite>> {
-    let mut sections = vec![Section::default()];
-    let mut aliases = BTreeMap::new();
-    for (index, line) in config.lines().enumerate() {
-        if index >= 12_000 {
+struct IncludeRoot<'a> {
+    folder: &'a Path,
+    canonical: PathBuf,
+}
+
+impl IncludeRoot<'_> {
+    fn expand(&self, word: &str) -> io::Result<Vec<PathBuf>> {
+        if word.starts_with('~') || word.contains(['%', '$']) {
             return Err(invalid(
-                "Die OpenSSH-Konfiguration enthält mehr als 12000 Zeilen.",
+                "OpenSSH Include benötigt einen Pfad im Importordner ohne Platzhalter für Benutzer oder Variablen.",
             ));
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+        let requested = Path::new(word);
+        let relative = if requested.is_absolute() {
+            requested
+                .strip_prefix(self.folder)
+                .map_err(|_| self.outside())?
+        } else {
+            requested
+        };
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(self.outside());
         }
-        let key_end = trimmed
-            .find(|ch: char| ch.is_whitespace() || ch == '=')
-            .unwrap_or(trimmed.len());
-        let directive = trimmed[..key_end].to_ascii_lowercase();
-        let value = trimmed[key_end..]
-            .trim_start()
-            .trim_start_matches('=')
-            .trim_start();
-        let words = config_words(value)?;
-        if matches!(directive.as_str(), "include" | "match") {
+        let (Some(parent), Some(name)) = (
+            relative.parent(),
+            relative.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return Err(invalid("OpenSSH Include benötigt einen Dateinamen."));
+        };
+        if parent.to_string_lossy().contains(['*', '?', '[', ']']) {
             return Err(invalid(
-                "OpenSSH Include und Match brauchen einen separaten Export ohne diese Anweisungen.",
+                "OpenSSH Include unterstützt Suchmuster im Dateinamen.",
             ));
         }
-        if directive == "host" {
-            let mut section = Section::default();
-            for word in words {
-                let excluded = word.starts_with('!');
-                let pattern = word.strip_prefix('!').unwrap_or(&word);
-                if !pattern.contains(['*', '?']) && !excluded {
-                    aliases
-                        .entry(word.to_ascii_lowercase())
-                        .or_insert_with(|| word.clone());
+        let parent = match self.folder.join(parent).canonicalize() {
+            Ok(path) if path.starts_with(&self.canonical) => path,
+            Ok(_) => return Err(self.outside()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut paths = Vec::new();
+        if name.contains(['*', '?', '[']) {
+            let pattern = GlobBuilder::new(name)
+                .backslash_escape(false)
+                .case_insensitive(cfg!(windows))
+                .build()
+                .map_err(|_| invalid("Ungültiges Dateimuster in OpenSSH Include."))?
+                .compile_matcher();
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if (!file_name.to_string_lossy().starts_with('.') || name.starts_with('.'))
+                    && pattern.is_match(&file_name)
+                {
+                    if paths.len() >= 128 {
+                        return Err(invalid("OpenSSH Include findet zu viele Dateien."));
+                    }
+                    paths.push(entry.path());
                 }
-                let escaped = pattern
-                    .replace('[', "\\[")
-                    .replace(']', "\\]")
-                    .replace('{', "\\{")
-                    .replace('}', "\\}");
-                let glob = GlobBuilder::new(&escaped)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|_| invalid("Ungültiges Host-Muster in der OpenSSH-Konfiguration."))?;
-                section.patterns.push((excluded, glob.compile_matcher()));
             }
-            if section.patterns.is_empty() || aliases.len() > SESSION_LIMIT {
-                return Err(invalid(
-                    "Ungültiger Host-Abschnitt oder mehr als 2000 OpenSSH-Profile.",
-                ));
-            }
-            sections.push(section);
-        } else if !words.is_empty() {
-            sections
-                .last_mut()
-                .expect("global section")
-                .fields
-                .push((directive, words.join(" ")));
+            paths.sort();
+        } else {
+            paths.push(parent.join(name));
         }
+        let mut files = Vec::new();
+        for path in paths {
+            let path = match path.canonicalize() {
+                Ok(path) if path.starts_with(&self.canonical) => path,
+                Ok(_) => return Err(self.outside()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !path.metadata()?.is_file() {
+                return Err(invalid("OpenSSH Include erwartet eine reguläre Datei."));
+            }
+            files.push(path);
+        }
+        Ok(files)
     }
-    require_sites(
-        aliases
-            .into_values()
-            .map(|alias| {
-                let result = ssh_site(&alias, &sections, keys);
-                (alias, result)
-            })
-            .collect(),
-    )
+
+    fn outside(&self) -> io::Error {
+        invalid("OpenSSH Include muss innerhalb des Importordners bleiben.")
+    }
 }
 
 fn config_words(input: &str) -> io::Result<Vec<String>> {
@@ -290,21 +458,124 @@ fn config_words(input: &str) -> io::Result<Vec<String>> {
     Ok(words)
 }
 
-fn ssh_site(alias: &str, sections: &[Section], keys: &KnownHosts) -> io::Result<FtpProfile> {
+struct Jump {
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+}
+
+impl Jump {
+    fn parse(value: &str) -> io::Result<Self> {
+        let invalid_hop = || invalid("Ungültiger SSH-Sprungserver in OpenSSH ProxyJump.");
+        let value = value.strip_prefix("ssh://").unwrap_or(value);
+        if value.contains(['/', '\\', '%', '#', '?'])
+            || value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(invalid_hop());
+        }
+        let (user, authority) = if let Some((user, authority)) = value.split_once('@') {
+            if user.is_empty() || user.contains(':') || authority.contains('@') {
+                return Err(invalid_hop());
+            }
+            (Some(user.to_owned()), authority)
+        } else {
+            (None, value)
+        };
+        let url = Url::parse(&format!("ssh://{authority}")).map_err(|_| invalid_hop())?;
+        let host = url
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(invalid_hop)?;
+        if url.port() == Some(0) || authority.ends_with(':') || host.eq_ignore_ascii_case("none") {
+            return Err(invalid_hop());
+        }
+        Ok(Self {
+            host: host.trim_matches(['[', ']']).to_owned(),
+            user,
+            port: url.port(),
+        })
+    }
+}
+
+struct SshSite<'a> {
+    profile: FtpProfile,
+    proxy: Option<(&'a str, &'a str)>,
+}
+
+impl<'a> SshSite<'a> {
+    fn jump_route(&self) -> io::Result<Option<&'a str>> {
+        match self.proxy {
+            None => Ok(None),
+            Some((_, value)) if value.eq_ignore_ascii_case("none") => Ok(None),
+            Some(("proxyjump", value)) => Ok(Some(value)),
+            _ => Err(invalid(
+                "Ein OpenSSH-ProxyCommand muss manuell eingerichtet werden.",
+            )),
+        }
+    }
+}
+
+fn endpoint(profile: &FtpProfile) -> (String, String) {
+    (profile.address.to_ascii_lowercase(), profile.user.clone())
+}
+
+fn append_jumps(
+    route: &str,
+    sections: &[Section],
+    keys: &KnownHosts,
+    seen: &mut BTreeSet<(String, String)>,
+    jumps: &mut Vec<FtpProfile>,
+) -> io::Result<()> {
+    for token in route.split(',') {
+        if seen.len() > MAX_SSH_JUMPS {
+            return Err(invalid(
+                "Die SSH-Sprungserverkette darf höchstens acht Server enthalten.",
+            ));
+        }
+        let jump = Jump::parse(token)?;
+        let site = ssh_site(&jump.host, sections, keys, Some(&jump))?;
+        if !seen.insert(endpoint(&site.profile)) {
+            return Err(invalid("Die SSH-Sprungserverkette enthält einen Kreis."));
+        }
+        // A preceding hop in the explicit list overrides this host's proxy.
+        // The first hop may have an independent route of its own.
+        if jumps.is_empty()
+            && let Some(route) = site.jump_route()?
+        {
+            append_jumps(route, sections, keys, seen, jumps)?;
+        }
+        jumps.push(site.profile);
+    }
+    Ok(())
+}
+
+fn ssh_site<'a>(
+    alias: &str,
+    sections: &'a [Section],
+    keys: &KnownHosts,
+    overrides: Option<&Jump>,
+) -> io::Result<SshSite<'a>> {
     let mut options = BTreeMap::new();
     let mut identity_files = BTreeSet::new();
-    for section in sections.iter().filter(|section| section.matches(alias)) {
+    let mut proxy = None;
+    for section in sections
+        .iter()
+        .filter(|section| matches(&section.conditions, alias))
+    {
         for (key, value) in &section.fields {
             options.entry(key.as_str()).or_insert(value.as_str());
             if key == "identityfile" {
                 identity_files.insert(value.as_str());
             }
+            if proxy.is_none() && matches!(key.as_str(), "proxyjump" | "proxycommand") {
+                proxy = Some((key.as_str(), value.as_str()));
+            }
         }
     }
     let value = |key| options.get(key).copied().unwrap_or_default();
     for key in [
-        "proxyjump",
-        "proxycommand",
         "identityagent",
         "canonicaldomains",
         "userknownhostsfile",
@@ -354,10 +625,17 @@ fn ssh_site(alias: &str, sections: &[Section], keys: &KnownHosts) -> io::Result<
     };
     let fields = [
         ("hostname", host),
-        ("portnumber", value("port").to_owned()),
+        (
+            "portnumber",
+            overrides
+                .and_then(|jump| jump.port)
+                .map_or_else(|| value("port").to_owned(), |port| port.to_string()),
+        ),
         (
             "username",
-            if value("user").is_empty() {
+            if let Some(user) = overrides.and_then(|jump| jump.user.as_ref()) {
+                user.clone()
+            } else if value("user").is_empty() {
                 std::env::var("USERNAME")
                     .or_else(|_| std::env::var("USER"))
                     .unwrap_or_default()
@@ -414,12 +692,21 @@ fn ssh_site(alias: &str, sections: &[Section], keys: &KnownHosts) -> io::Result<
     {
         site.ssh_agent = Some(SshAgent::OpenSsh);
     }
-    Ok(site)
+    Ok(SshSite {
+        profile: site,
+        proxy,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_config(text: &str, keys: &KnownHosts) -> io::Result<Vec<ImportedSite>> {
+        let mut config = Config::default();
+        config.read(text, &[], None, &mut Vec::new())?;
+        config.sites(keys)
+    }
 
     fn ed25519(byte: u8) -> String {
         let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
@@ -453,6 +740,132 @@ mod tests {
             parse_config("Host build\nProxyCommand example", &keys).unwrap()[0]
                 .1
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn proxyjump_preserves_connection_order_and_host_key_scope() {
+        let keys = KnownHosts::parse(&format!(
+            "[bastion.example]:2207 ssh-ed25519 {}\n[entry.example]:2222 ssh-ed25519 {}\n[2001:db8::7]:2227 ssh-ed25519 {}",
+            ed25519(1), ed25519(2), ed25519(3),
+        )).unwrap();
+        let sites = parse_config(
+            r#"
+Host target
+    HostName target.example
+    User dev
+    ProxyJump override@bastion:2207,ssh://ops@[2001:db8::7]:2227
+    ProxyCommand ignored
+Host bastion
+    HostName bastion.example
+    Port 2200
+    User normal
+    ProxyJump gateway@entry.example:2222
+Host 2001:db8::7
+    ProxyCommand unused-with-explicit-predecessor
+"#,
+            &keys,
+        )
+        .unwrap();
+        let profiles: BTreeMap<_, _> = sites
+            .into_iter()
+            .filter_map(|(name, result)| Some((name, result.ok()?)))
+            .collect();
+        let target = &profiles["target"];
+        assert_eq!(target.user, "dev");
+        let last = &profiles[target.ssh_jump.as_ref().unwrap()];
+        let middle = &profiles[last.ssh_jump.as_ref().unwrap()];
+        let first = &profiles[middle.ssh_jump.as_ref().unwrap()];
+        assert!(first.ssh_jump.is_none());
+        for (hop, user, endpoint) in [
+            (first, "gateway", "sftp://entry.example:2222/"),
+            (middle, "override", "sftp://bastion.example:2207/"),
+            (last, "ops", "sftp://[2001:db8::7]:2227/"),
+        ] {
+            assert_eq!(hop.user, user);
+            assert_eq!(hop.address, endpoint);
+            assert_eq!(
+                Some(hop.ssh_fingerprint.clone()),
+                keys.fingerprint(endpoint).unwrap()
+            );
+        }
+        assert_eq!(profiles["bastion"].user, "normal");
+    }
+
+    #[test]
+    fn proxyjump_rejects_cycles_bad_arguments_and_overlong_routes() {
+        let sites = parse_config(
+            r#"
+Host cycle-a
+    ProxyJump cycle-b
+Host cycle-b
+    ProxyJump cycle-a
+Host empty
+    ProxyJump
+Host invalid
+    ProxyJump ssh://user:secret@host
+Host too-long
+    ProxyJump a,b,c,d,e,f,g,h,i
+Host command-first
+    ProxyCommand configure-manually
+    ProxyJump bastion
+Host direct
+    ProxyJump none
+    ProxyCommand ignored
+"#,
+            &KnownHosts::default(),
+        )
+        .unwrap();
+        assert_eq!(sites.len(), 7);
+        for (name, result) in sites {
+            if name == "direct" {
+                assert!(result.unwrap().ssh_jump.is_none());
+            } else {
+                assert!(!result.unwrap_err().to_string().contains("secret"));
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_include_preserves_order_and_host_scope() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("config");
+        let parts = work.path().join("parts");
+        fs::create_dir(&parts).unwrap();
+        fs::write(&path, "Include parts/*.conf\nHost build\n Include build.local\n User fallback\nHost other\n User other-user\n").unwrap();
+        fs::write(parts.join("20.conf"), "Host *\n Port 9999\n").unwrap();
+        fs::write(
+            parts.join("10.conf"),
+            "Host build\n HostName build.example\n Port 2222\n",
+        )
+        .unwrap();
+        fs::write(
+            work.path().join("build.local"),
+            "User build-user\nHost other\n User must-not-leak\n",
+        )
+        .unwrap();
+        let sites = read_openssh(&path).unwrap();
+        let build = sites[0].1.as_ref().unwrap();
+        assert_eq!(build.address, "sftp://build.example:2222/");
+        assert_eq!(build.user, "build-user");
+        let other = sites[1].1.as_ref().unwrap();
+        assert_eq!(other.address, "sftp://other:9999/");
+        assert_eq!(other.user, "other-user");
+
+        fs::write(&path, "Include nested.conf\nHost build\n").unwrap();
+        fs::write(work.path().join("nested.conf"), "Include config\n").unwrap();
+        assert!(
+            read_openssh(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("Kreis")
+        );
+        fs::write(&path, "Include ../untrusted.conf\nHost build\n").unwrap();
+        assert!(
+            read_openssh(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("Importordner")
         );
     }
 

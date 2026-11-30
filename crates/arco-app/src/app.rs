@@ -303,6 +303,7 @@ fn load_directory(
     password: Option<crate::panel::ArchivePassword>,
     comments: bool,
     hidden: bool,
+    reload_remote: bool,
     job: &JobContext,
 ) -> io::Result<LoadedDirectory> {
     let cancel = &job.cancel;
@@ -361,7 +362,7 @@ fn load_directory(
                 shell: Default::default(),
             })
         }
-        Location::Ftp(location) => ftp_panel::read_panel(location, cancel),
+        Location::Ftp(location) => ftp_panel::read_panel(location, reload_remote, cancel),
         Location::Wfx(location) => wfx_panel::read_panel(location, job),
         Location::Shell(location) => shell_panel::read_panel(location, hidden, cancel),
     }
@@ -2008,8 +2009,16 @@ impl App {
                 cancel,
                 sender: sender.clone(),
             };
-            let directory =
-                load_directory(&mut target, cached, password, comments, hidden, &job).map(Box::new);
+            let directory = load_directory(
+                &mut target,
+                cached,
+                password,
+                comments,
+                hidden,
+                matches!(navigation, Navigation::Refresh),
+                &job,
+            )
+            .map(Box::new);
             if sender
                 .send(Event::Load {
                     side,

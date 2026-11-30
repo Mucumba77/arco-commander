@@ -1,4 +1,7 @@
-use crate::profile::{FtpAddressFamily, FtpGateway, FtpProfile, FtpSecurity, read_tc_text};
+use crate::network_import::{RoutedSite, sites_with_routes};
+use crate::profile::{
+    FtpAddressFamily, FtpGateway, FtpProfile, FtpSecurity, NetworkDirectoryCache, read_tc_text,
+};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -24,6 +27,8 @@ pub const WINSCP_FIELDS: &[&str] = &[
     "RemoteDirectory",
     "LocalDirectory",
     "SynchronizeBrowsing",
+    "CacheDirectories",
+    "CacheDirectoryChanges",
     "PublicKeyFile",
     "SshHostKey",
     "AddressFamily",
@@ -38,6 +43,11 @@ pub const WINSCP_FIELDS: &[&str] = &[
     "ProxyLocalCommand",
     "ProxyUsername",
     "Tunnel",
+    "TunnelHostName",
+    "TunnelPortNumber",
+    "TunnelUserName",
+    "TunnelPublicKeyFile",
+    "TunnelHostKey",
     "WebDavLiberalEscaping",
     "WebDavCrossDomainRedirects",
     "WebDavUnencryptedRedirects",
@@ -60,10 +70,63 @@ pub fn read_sites(path: &Path) -> io::Result<Vec<ImportedSite>> {
 
 fn parse_sites(input: &str) -> io::Result<Vec<ImportedSite>> {
     let (sites, host_keys) = parse_records(input)?;
-    Ok(sites
-        .into_iter()
-        .map(|(name, fields)| (name, site(&fields, &host_keys)))
-        .collect())
+    Ok(routed_sites(sites, &host_keys))
+}
+
+pub(super) fn routed_sites(records: SessionRecords, keys: &HostKeys<'_>) -> Vec<ImportedSite> {
+    sites_with_routes(records, |_, fields| routed_site(&fields, keys))
+}
+
+fn routed_site(fields: &SessionFields, keys: &HostKeys<'_>) -> io::Result<RoutedSite> {
+    let mut profile = site(fields, keys)?;
+    let value = |key| fields.get(key).map(String::as_str).unwrap_or_default();
+    if !flag(value("tunnel")) {
+        return Ok((profile, Vec::new()));
+    }
+    if !profile.security.is_ssh() || !profile.local_proxy_command.is_empty() {
+        return Err(invalid(
+            "Dieser WinSCP-SSH-Tunnel muss manuell eingerichtet werden.",
+        ));
+    }
+    let (user, host) = value("tunnelhostname")
+        .rsplit_once('@')
+        .unwrap_or_else(|| (value("tunnelusername"), value("tunnelhostname")));
+    if host.is_empty() || user.is_empty() && value("tunnelhostname").contains('@') {
+        return Err(invalid(
+            "Der WinSCP-SSH-Tunnel enthält keine gültige Serveradresse.",
+        ));
+    }
+    let tunnel_fields = [
+        ("hostname", host),
+        ("username", user),
+        ("portnumber", value("tunnelportnumber")),
+        ("publickeyfile", value("tunnelpublickeyfile")),
+        ("sshhostkey", value("tunnelhostkey")),
+        ("authgssapikex", value("authgssapikex")),
+        ("addressfamily", value("addressfamily")),
+        ("timeout", value("timeout")),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect();
+    let mut jump = site(&tunnel_fields, keys)?;
+    let target = Url::parse(&profile.address).map_err(io::Error::other)?;
+    let hop = Url::parse(&jump.address).map_err(io::Error::other)?;
+    if target
+        .host_str()
+        .zip(hop.host_str())
+        .is_some_and(|(target, hop)| target.eq_ignore_ascii_case(hop))
+        && target.port() == hop.port()
+        && profile.user == jump.user
+    {
+        return Err(invalid("Die SSH-Sprungserverkette enthält einen Kreis."));
+    }
+    // WinSCP applies the saved proxy on the outside of the SSH tunnel.
+    jump.proxy = std::mem::take(&mut profile.proxy);
+    jump.proxy_user = std::mem::take(&mut profile.proxy_user);
+    jump.ssh_proxy_dns_locally = std::mem::take(&mut profile.ssh_proxy_dns_locally);
+    jump.telnet_proxy_command = std::mem::take(&mut profile.telnet_proxy_command);
+    Ok((profile, vec![jump]))
 }
 
 fn parse_records(input: &str) -> io::Result<(SessionRecords, HostKeys<'_>)> {
@@ -126,9 +189,9 @@ pub(super) fn site(
     host_keys: &BTreeMap<String, Option<&str>>,
 ) -> io::Result<FtpProfile> {
     let value = |key| fields.get(key).map(String::as_str).unwrap_or_default();
-    if flag(value("isworkspace")) || flag(value("workspace")) || flag(value("tunnel")) {
+    if flag(value("isworkspace")) || flag(value("workspace")) {
         return Err(invalid(
-            "Dieser WinSCP-Eintrag benötigt einen Arbeitsbereich oder SSH-Tunnel.",
+            "Dieser WinSCP-Eintrag benötigt einen Arbeitsbereich.",
         ));
     }
     if !value("tlsclientcertificatefile").is_empty() {
@@ -364,6 +427,18 @@ pub(super) fn site(
         },
         local_directory: local_directory.is_absolute().then_some(local_directory),
         synchronize_browsing: flag(value("synchronizebrowsing")),
+        directory_cache: NetworkDirectoryCache {
+            listing_seconds: if flag(value("cachedirectories")) {
+                30
+            } else {
+                0
+            },
+            path_seconds: if flag(value("cachedirectorychanges")) {
+                30
+            } else {
+                0
+            },
+        },
         ..Default::default()
     })
 }
@@ -649,6 +724,8 @@ UserName=arco
 Password=private
 RemoteDirectory=/a b/100%
 SynchronizeBrowsing=1
+CacheDirectories=1
+CacheDirectoryChanges=0
 [Sessions\Archiv]
 HostName=s3.test
 FSProtocol=7
@@ -669,6 +746,13 @@ Tunnel=1
         assert_eq!(profile.address, "sftp://example.test:2222/a%20b/100%25");
         assert_eq!(profile.security, FtpSecurity::Sftp);
         assert!(profile.synchronize_browsing);
+        assert_eq!(
+            profile.directory_cache,
+            NetworkDirectoryCache {
+                listing_seconds: 30,
+                path_seconds: 0
+            }
+        );
         assert!(!sites[1].1.as_ref().unwrap().synchronize_browsing);
         assert!(profile.credential.is_none() && profile.ssh_fingerprint.is_empty());
         assert_eq!(sites[1].1.as_ref().unwrap().s3_region, "eu-central-1");
@@ -679,6 +763,57 @@ Tunnel=1
             "arn:aws:iam::123456789012:role/Archive"
         );
         assert!(sites[2].1.is_err());
+    }
+
+    #[test]
+    fn import_winscp_ssh_tunnel_keeps_host_keys_and_proxy_on_their_own_hops() {
+        let tunnel_pin = format!("SHA256:{}", STANDARD_NO_PAD.encode([1; 32]));
+        let target_pin = format!("SHA256:{}", STANDARD_NO_PAD.encode([2; 32]));
+        let input = format!(
+            r#"
+[Sessions\Team%2FTarget]
+HostName=target.example
+PortNumber=2222
+UserName=app
+FSProtocol=0
+SshHostKey={target_pin}
+Tunnel=1
+TunnelHostName=ops@bastion.example
+TunnelPortNumber=2200
+TunnelUserName=overridden
+TunnelHostKey={tunnel_pin}
+TunnelPasswordPlain=private
+ProxyMethod=3
+ProxyHost=proxy.example
+ProxyPort=8081
+ProxyUsername=proxy-user
+"#
+        );
+        let sites = parse_sites(&input).unwrap();
+        let (records, keys) = parse_records(&input).unwrap();
+        let registry =
+            crate::network_import::registry_sites(records, &BTreeMap::new(), true).unwrap();
+        assert!(keys.is_empty());
+        for sites in [sites, registry] {
+            let [(jump_name, jump), (target_name, target)] = sites.as_slice() else {
+                panic!("expected target and jump");
+            };
+            let jump = jump.as_ref().unwrap();
+            let target = target.as_ref().unwrap();
+            assert_eq!(target_name, "Team/Target");
+            assert_eq!(target.security, FtpSecurity::Scp);
+            assert_eq!(target.ssh_jump.as_ref(), Some(jump_name));
+            assert_eq!(target.ssh_fingerprint, target_pin);
+            assert!(target.proxy.is_empty());
+            assert!(target.proxy_user.is_empty());
+            assert_eq!(jump.address, "sftp://bastion.example:2200/");
+            assert_eq!(jump.user, "ops");
+            assert_eq!(jump.ssh_fingerprint, tunnel_pin);
+            assert_eq!(jump.proxy, "http://proxy.example:8081/");
+            assert_eq!(jump.proxy_user, "proxy-user");
+            assert!(jump.credential.is_none());
+            assert!(jump.ssh_jump.is_none());
+        }
     }
 
     #[test]

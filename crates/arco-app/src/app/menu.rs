@@ -312,9 +312,21 @@ const MENU: &[Category] = &[
                     ("FTP herunterladen", "ftp-download"),
                     ("FTP-Downloadliste …", "ftp-download-list"),
                     ("FTP hochladen", "ftp-upload"),
-                    ("Datei verschlüsselt hochladen …", "encrypted-upload"),
-                    ("Datei entschlüsselt herunterladen …", "encrypted-download"),
+                    (
+                        "Datei oder Ordner verschlüsselt hochladen …",
+                        "encrypted-upload",
+                    ),
+                    (
+                        "Paket herunterladen und entschlüsseln …",
+                        "encrypted-download",
+                    ),
+                    (
+                        "WinSCP-verschlüsselten Ordner öffnen …",
+                        "winscp-encrypted-open",
+                    ),
+                    ("Verschlüsselte Ansicht verlassen", "winscp-encrypted-leave"),
                     ("Verbindungsdetails", "ftp-details"),
+                    ("Server-Verzeichniscache leeren", "ftp-clear-cache"),
                     ("SSH-Terminal im Serverordner öffnen", "ssh-terminal"),
                     ("SSH-Terminal im Anmeldeordner öffnen", "ssh-terminal-home"),
                     ("Server-URLs kopieren", "ftp-copy-url"),

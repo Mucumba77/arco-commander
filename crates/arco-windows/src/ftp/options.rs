@@ -373,6 +373,7 @@ impl Session {
         input: &str,
         cancel: &AtomicBool,
     ) -> io::Result<String> {
+        let _navigation = self.navigation_mutation();
         let input = input.trim();
         let (verb, tail) = input.split_once(' ').unwrap_or((input, ""));
         let verb = verb.to_ascii_uppercase();

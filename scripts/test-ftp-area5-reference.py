@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import posixpath
 import select
 import socket
 import socketserver
@@ -37,6 +38,11 @@ class Server(socketserver.ThreadingTCPServer):
         self.checksum = checksum
         self.require_protection = require_protection
         self.files = {"note with spaces.txt": b"initial text"} if require_protection else {"fixture.txt": b"reference\n"}
+        self.folders = None
+        self.rename_no_replace = False
+        self.rename_race = None
+        self.stage_faults = {}
+        self.stage_writes = []
         self.otp_count = 1 if skey else 99
         self.lock = threading.Lock()
         self.passive_ports = set()
@@ -65,6 +71,7 @@ class Ftp(socketserver.BaseRequestHandler):
         self.authenticated = False
         self.gateway_step = 0
         self.rename_from = None
+        self.directory = "/"
         self.deny_fxp = False
         try:
             if self.server.implicit:
@@ -93,6 +100,12 @@ class Ftp(socketserver.BaseRequestHandler):
 
     def reply(self, value):
         self.control.sendall((value + "\r\n").encode("cp1252"))
+
+    @property
+    def files(self):
+        if self.server.folders is None:
+            return self.server.files
+        return self.server.folders[self.directory]
 
     def command(self, verb, argument):
         if self.server.gateway_steps and not self.authenticated:
@@ -160,8 +173,8 @@ class Ftp(socketserver.BaseRequestHandler):
         elif verb == "FEAT":
             extension = f" {self.server.checksum}\r\n" if self.server.checksum else ""
             self.reply(f"211-Features\r\n MLSD\r\n SIZE\r\n MODE Z\r\n{extension}211 End")
-        elif verb == self.server.checksum and argument in self.server.files:
-            payload = self.server.files[argument]
+        elif verb == self.server.checksum and argument in self.files:
+            payload = self.files[argument]
             if verb == "XSHA1":
                 digest = hashlib.sha1(payload).hexdigest()
             elif verb == "XCRC":
@@ -172,9 +185,21 @@ class Ftp(socketserver.BaseRequestHandler):
         elif verb == "SYST":
             self.reply("215 UNIX Type: L8")
         elif verb == "PWD":
-            self.reply('257 "/" is the current directory')
+            self.reply(f'257 "{self.directory}" is the current directory')
         elif verb == "CWD":
-            self.reply("250 Directory changed" if argument == "/" else "550 Directory missing")
+            folder = posixpath.normpath(posixpath.join(self.directory, argument))
+            if folder == "/" or self.server.folders is not None and folder in self.server.folders:
+                self.directory = folder
+                self.reply("250 Directory changed")
+            else:
+                self.reply("550 Directory missing")
+        elif verb == "MKD" and self.server.folders is not None:
+            folder = posixpath.join(self.directory, argument)
+            with self.server.lock:
+                created = folder not in self.server.folders
+                if created:
+                    self.server.folders[folder] = {}
+            self.reply(f'257 "{folder}" created' if created else "550 Directory already exists")
         elif verb == "TYPE":
             self.binary = argument == "I"
             self.reply("200 Type selected")
@@ -183,25 +208,28 @@ class Ftp(socketserver.BaseRequestHandler):
             self.reply("200 Mode selected")
         elif verb == "SIZE":
             self.deny_fxp = argument == "fxp-denied.bin"
-            payload = self.server.files.get(argument)
+            payload = self.files.get(argument)
             self.reply(f"213 {len(payload)}" if payload is not None else "550 Missing")
         elif verb == "REST":
             self.offset = int(argument)
             self.reply("350 Restart position set")
         elif verb == "RNFR":
             with self.server.lock:
-                self.rename_from = argument if argument in self.server.files else None
+                self.rename_from = argument if argument in self.files else None
             self.reply("350 Source accepted" if self.rename_from is not None else "550 Missing source")
         elif verb == "RNTO":
             with self.server.lock:
                 old, self.rename_from = self.rename_from, None
-                exists = old in self.server.files
-                if exists:
-                    self.server.files[argument] = self.server.files.pop(old)
-            self.reply("250 Renamed" if exists else "550 Missing source")
+                if self.server.rename_race == (self.directory, argument):
+                    self.files[argument] = b"arrived before RNTO"
+                    self.server.rename_race = None
+                allowed = old in self.files and not (self.server.rename_no_replace and argument in self.files)
+                if allowed:
+                    self.files[argument] = self.files.pop(old)
+            self.reply("250 Renamed" if allowed else "550 Rename refused")
         elif verb == "DELE":
             with self.server.lock:
-                removed = self.server.files.pop(argument, None)
+                removed = self.files.pop(argument, None)
             self.reply("250 Deleted" if removed is not None else "550 Missing file")
         elif self.server.fxp_target and verb in {"PORT", "EPRT"}:
             self.setup_fxp(verb, argument)
@@ -261,7 +289,7 @@ class Ftp(socketserver.BaseRequestHandler):
         if self.server.require_protection and not self.protected:
             self.reply("534 Protected data connection required")
             return
-        entries = dict(self.server.files)
+        entries = dict(self.files)
         if self.server.fxp_target and verb == "RETR" and not self.active_data:
             self.reply("425 Direct data channel required")
             return
@@ -278,6 +306,13 @@ class Ftp(socketserver.BaseRequestHandler):
                 attempt = (verb, argument, offset)
                 self.server.resume_attempts.append(attempt)
                 fault = self.server.resume_faults.pop(attempt, None)
+        if argument.startswith("arco-resume-") and verb in {"STOR", "APPE"}:
+            offset = len(entries.get(argument, b"")) if verb == "APPE" else 0
+            with self.server.lock:
+                self.server.stage_writes.append((self.directory, verb, offset))
+                cut = self.server.stage_faults.pop((self.directory, verb, offset), None)
+            if cut is not None:
+                fault = ("cut", cut)
         self.reply("150 Data channel ready")
         if self.active_data:
             connection = socket.create_connection(self.active_data, timeout=10)
@@ -299,17 +334,24 @@ class Ftp(socketserver.BaseRequestHandler):
                 if not self.binary:
                     payload = payload.replace(b"\r\n", b"\n")
                 with self.server.lock:
-                    previous = self.server.files.get(argument, b"") if verb == "APPE" else b""
+                    previous = self.files.get(argument, b"") if verb == "APPE" else b""
                     if fault and fault[0] == "truncate":
-                        self.server.files[argument] = previous[:16_384]
+                        self.files[argument] = previous[:16_384]
                     else:
-                        self.server.files[argument] = previous + payload
+                        self.files[argument] = previous + payload
             else:
                 if verb == "MLSD":
-                    payload = "".join(
+                    items = "".join(
                         f"type=file;size={len(data)};modify=20261117010000; {name}\r\n"
                         for name, data in entries.items()
-                    ).encode("cp1252")
+                    )
+                    if self.server.folders is not None:
+                        items += "".join(
+                            f"type=dir;modify=20261117010000; {posixpath.basename(folder)}\r\n"
+                            for folder in self.server.folders
+                            if folder != "/" and posixpath.dirname(folder) == self.directory
+                        )
+                    payload = items.encode("cp1252")
                 elif verb == "LIST":
                     if argument == "-a":
                         entries[".hidden"] = b"h"
@@ -333,9 +375,9 @@ class Ftp(socketserver.BaseRequestHandler):
                     payload = payload[:fault[1]]
                     if fault[0] == "change":
                         with self.server.lock:
-                            data = bytearray(self.server.files[argument])
+                            data = bytearray(self.files[argument])
                             data[60_000] ^= 0xff
-                            self.server.files[argument] = bytes(data)
+                            self.files[argument] = bytes(data)
                 connection.sendall(payload)
             if self.protected and (not fault or fault[0] == "ack"):
                 connection.unwrap().close()
@@ -485,6 +527,106 @@ def verify_resume_script(executable, profile, server, content):
     assert not server.resume_faults, server.resume_faults
     assert (root / "output.bin").read_bytes() == server.files["resume-cli-put.bin"] == content
     print("FTP resume: CLI get and put recovered after interrupted transfers.")
+
+
+def verify_tree_resume_script(executable, folder, server, content, mode, ca=None):
+    root = folder / f"tree-{mode}"
+    root.mkdir()
+    profile = root / "profile.json"
+    settings = {"address": server.url("localhost") if ca else server.url(),
+                "user": "arco", "security": mode}
+    if ca:
+        settings["ca_bundle"] = str(ca)
+    profile.write_text(json.dumps({"ftp_profiles": {"Resume tree": settings}}), encoding="utf-8")
+    complete, partial = "resume-tree-complete.bin", "resume-tree-incomplete.bin"
+    server.files = {complete: b"existing content", partial: content}
+    (root / complete).write_bytes(server.files[complete])
+    server.resume_faults = {
+        ("RETR", partial, 0): ("cut", 98_304),
+        ("RETR", partial, 98_304): ("cut", 32_768),
+        ("RETR", partial, 131_072): ("cut", 32_768),
+    }
+    script = f'lcd "{root}"\nopen "Resume tree"\nget -recursive -resume resume-tree-*.bin .\n'
+
+    def run(expected):
+        result = subprocess.run([
+            str(executable.resolve()), "--profile", str(profile), "--script", "-",
+            "--password-env", "ARCO_TEST_FTP_RESUME_PASSWORD",
+        ], input=script, encoding="utf-8", capture_output=True, timeout=45,
+            env=dict(os.environ, ARCO_TEST_FTP_RESUME_PASSWORD="test-only"))
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        return result
+
+    run(1)
+    assert not server.resume_faults and not (root / partial).exists(), server.resume_faults
+    result = json.loads(run(0).stdout.splitlines()[-1])["event"]
+    assert result["skipped"] == result["completed"] == 1, result
+    assert ("RETR", partial, 163_840) in server.resume_attempts, server.resume_attempts
+    assert (root / partial).read_bytes() == content
+    print(f"{mode}: recursive get reused the checkpoint and verified the completed file.")
+
+
+def verify_tree_upload_resume(executable, folder, server, content, mode, ca=None, protected=True):
+    root = folder / f"upload-{mode}-{protected}"
+    source = root / "upload tree"
+    (source / "nested" / "empty").mkdir(parents=True)
+    (source / "done.txt").write_bytes(b"completed entry")
+    (source / "nested" / "large.bin").write_bytes(content)
+    server.folders = {"/": {}}
+    server.rename_no_replace = protected
+    settings = {"address": server.url("localhost") if ca else server.url(),
+                "user": "arco", "security": mode}
+    if ca:
+        settings["ca_bundle"] = str(ca)
+    profile = root / "profile.json"
+    profile.write_text(json.dumps({"ftp_profiles": {"Upload tree": settings}}), encoding="utf-8")
+    script = f'lcd "{root}"\nopen "Upload tree"\nput -recursive -resume "upload tree" .\n'
+
+    def run(expected):
+        result = subprocess.run([
+            str(executable.resolve()), "--profile", str(profile), "--script", "-",
+            "--password-env", "ARCO_TEST_FTP_RESUME_PASSWORD",
+        ], input=script, encoding="utf-8", capture_output=True, timeout=60,
+            env=dict(os.environ, ARCO_TEST_FTP_RESUME_PASSWORD="test-only"))
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        return result
+
+    nested = "/upload tree/nested"
+    if not protected:
+        assert "schützt belegte Namen" in run(1).stderr
+        assert not any(server.folders.values())
+        assert not server.stage_writes
+        print("FTP recursive put refused a server that overwrites on RNTO and removed probe files.")
+        return
+
+    server.stage_faults = {
+        (nested, "STOR", 0): 98_304,
+        (nested, "APPE", 98_304): 32_768,
+        (nested, "APPE", 131_072): 32_768,
+    }
+    run(1)
+    assert not server.stage_faults, server.stage_faults
+    assert server.folders["/upload tree"] == {"done.txt": b"completed entry"}
+    drafts = server.folders[nested]
+    [partial] = drafts
+    assert partial.startswith("arco-resume-") and drafts[partial] == content[:163_840]
+    drafts[partial] = b"x" + content[1:163_840]
+    assert "weicht von der lokalen Quelle ab" in run(1).stderr
+    assert drafts[partial] == b"x" + content[1:163_840] and "large.bin" not in drafts
+    drafts[partial] = content[:163_840]
+
+    result = json.loads(run(0).stdout.splitlines()[-1])["event"]
+    assert result["completed"] == result["skipped"] == 1, result
+    assert drafts == {"large.bin": content}
+    assert (nested, "APPE", 163_840) in server.stage_writes
+    assert server.folders[nested + "/empty"] == {}
+
+    (source / "nested" / "race.bin").write_bytes(b"intended contents")
+    server.rename_race = (nested, "race.bin")
+    run(1)
+    assert drafts["race.bin"] == b"arrived before RNTO"
+    assert all(not name.startswith("arco-rename-") for files in server.folders.values() for name in files)
+    print(f"{mode}: recursive put verified and reused staged data and protected a destination created at RNTO.")
 
 
 def main():
@@ -683,6 +825,16 @@ def main():
                 assert server.files == {"note with spaces.txt": b"later update"}, server.files
         if args.arco_net:
             verify_resume_script(args.arco_net, Path(folder) / "resume-profile.json", start(), resume_data)
+            verify_tree_resume_script(args.arco_net, Path(folder), start(), resume_data, "plain")
+            verify_tree_upload_resume(args.arco_net, Path(folder), start(), resume_data, "plain")
+            verify_tree_upload_resume(args.arco_net, Path(folder), start(), resume_data, "plain", protected=False)
+            for mode in ("explicit-tls", "implicit-tls"):
+                verify_tree_resume_script(args.arco_net, Path(folder),
+                                          start(tls=tls, implicit=mode == "implicit-tls", require_protection=True),
+                                          resume_data, mode, cert)
+                verify_tree_upload_resume(args.arco_net, Path(folder),
+                                          start(tls=tls, implicit=mode == "implicit-tls", require_protection=True),
+                                          resume_data, mode, cert)
             cli_proxy = stack.enter_context(http.server.ThreadingHTTPServer(
                 ("127.0.0.1", 0), FtpHttpForward,
             ))

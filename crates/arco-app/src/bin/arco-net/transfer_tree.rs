@@ -29,7 +29,7 @@ impl<'a> Transfer<'a> {
         profile_name: Option<&str>,
         cancel: &AtomicBool,
     ) -> io::Result<Value> {
-        self.validate_tree_options()?;
+        self.validate_tree_options(session, false)?;
         let target = LocalRoot::open(&local.join(self.target.unwrap_or(".")))?;
         let mut sources = Sources::default();
         let mut listings = BTreeMap::new();
@@ -75,7 +75,7 @@ impl<'a> Transfer<'a> {
                 cancel,
             )?);
         }
-        run_plans(plans, false, cancel)
+        run_plans(plans, false, self.resume, cancel)
     }
 
     pub(super) fn upload_tree(
@@ -87,7 +87,7 @@ impl<'a> Transfer<'a> {
         profile_name: Option<&str>,
         cancel: &AtomicBool,
     ) -> io::Result<Value> {
-        self.validate_tree_options()?;
+        self.validate_tree_options(session, true)?;
         let remote = match self.target {
             Some(path) if path.starts_with('/') => session.directory(path)?,
             Some(path) if path.trim_end_matches(['/', '\\']) != "." => session
@@ -142,18 +142,26 @@ impl<'a> Transfer<'a> {
                 cancel,
             )?);
         }
-        run_plans(plans, true, cancel)
+        run_plans(plans, true, self.resume, cancel)
     }
 
-    fn validate_tree_options(&self) -> io::Result<()> {
+    fn validate_tree_options(&self, session: &Session, upload: bool) -> io::Result<()> {
         if self.latest
-            || self.resume
             || self
                 .mode
                 .is_some_and(|mode| mode != PreferredTransferMode::Binary)
         {
             return Err(invalid(
-                "Ordnertransfers verwenden Binärmodus. -latest und -resume sind für einzelne Dateien und flache Dateilisten verfügbar.",
+                "Ordnertransfers verwenden Binärmodus. -latest gilt für einzelne Dateien und flache Dateilisten.",
+            ));
+        }
+        if self.resume
+            && !(session.is_sftp()
+                || session.security().is_ftp() && !session.is_http_forward_ftp()
+                || upload && session.security() == arco_windows::ftp::Security::S3)
+        {
+            return Err(invalid(
+                "Fortsetzbare Ordnertransfers benötigen SFTP, FTP oder FTPS. S3 unterstützt nur Ordneruploads.",
             ));
         }
         Ok(())
@@ -202,7 +210,7 @@ impl<'a> Transfer<'a> {
             |_| {},
         )?;
         for row in &plan.rows {
-            if conflicts(row) {
+            if conflicts(row, self.resume) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!(
@@ -216,9 +224,10 @@ impl<'a> Transfer<'a> {
     }
 }
 
-fn conflicts(row: &Row) -> bool {
+fn conflicts(row: &Row, resume: bool) -> bool {
     row.comparison == Comparison::TypeConflict
-        || matches!((row.info(0), row.info(1)), (Some(left), Some(right)) if !left.is_dir() || !right.is_dir())
+        || !resume
+            && matches!((row.info(0), row.info(1)), (Some(left), Some(right)) if !left.is_dir() || !right.is_dir())
 }
 
 fn checked_kind(metadata: &fs::Metadata) -> io::Result<()> {
@@ -230,7 +239,12 @@ fn checked_kind(metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn run_plans(plans: Vec<FtpPlan>, upload: bool, cancel: &AtomicBool) -> io::Result<Value> {
+fn run_plans(
+    plans: Vec<FtpPlan>,
+    upload: bool,
+    resume: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Value> {
     let mut completed = 0;
     let mut paths = Vec::new();
     let action = if upload {
@@ -243,7 +257,7 @@ fn run_plans(plans: Vec<FtpPlan>, upload: bool, cancel: &AtomicBool) -> io::Resu
     for row in plans
         .iter()
         .flat_map(|plan| &plan.rows)
-        .filter(|row| row.action == action)
+        .filter(|row| row.action == action || resume && row.info(1 - target).is_some())
     {
         let key = row.path(target).to_string_lossy().to_lowercase();
         if !reserved.insert(key) {
@@ -253,8 +267,20 @@ fn run_plans(plans: Vec<FtpPlan>, upload: bool, cancel: &AtomicBool) -> io::Resu
             ));
         }
     }
+    let skipped = if resume {
+        plans.iter().try_fold(0, |total, plan| {
+            plan.check_resumable_tree(upload, cancel)
+                .map(|count| total + count)
+        })?
+    } else {
+        0
+    };
     for plan in plans {
-        let report = plan.apply(cancel, |_| {});
+        let report = if resume {
+            plan.apply_resumable_tree(cancel)
+        } else {
+            plan.apply(cancel, |_| {})
+        };
         completed += report.completed;
         if report.cancelled {
             return Err(io::ErrorKind::Interrupted.into());
@@ -272,11 +298,15 @@ fn run_plans(plans: Vec<FtpPlan>, upload: bool, cancel: &AtomicBool) -> io::Resu
             });
         }
     }
-    Ok(if upload {
+    let mut result = if upload {
         json!({"uploaded": paths, "completed": completed})
     } else {
         json!({"downloaded": paths, "completed": completed})
-    })
+    };
+    if resume {
+        result["skipped"] = json!(skipped);
+    }
+    Ok(result)
 }
 
 struct Sources<T> {

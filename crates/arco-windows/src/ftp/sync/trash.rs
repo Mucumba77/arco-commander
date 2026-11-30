@@ -128,6 +128,10 @@ impl Session {
     }
 
     pub fn ensure_recycle_directory(&self, cancel: &AtomicBool) -> io::Result<Url> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.ensure_trash(self, cancel);
+        }
         let directory = self.recycle_directory()?;
         let start = self.initial_directory();
         let listing = self.list_sync(&start, cancel)?;
@@ -167,6 +171,10 @@ impl Session {
         entry: &Entry,
         cancel: &AtomicBool,
     ) -> io::Result<String> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.recycle(self, parent, entry, cancel);
+        }
         let bin = self.recycle_directory()?;
         let source = self.entry_url(parent, entry)?;
         if within(&source, &bin) || within(&bin, &source) {
@@ -206,6 +214,20 @@ impl Session {
         destination: &Url,
         cancel: &AtomicBool,
     ) -> io::Result<Entry> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.restore(self, slot, destination, cancel);
+        }
+        self.restore_recycled_entry_inner(slot, destination, None, cancel)
+    }
+
+    pub(in crate::ftp) fn restore_recycled_entry_inner(
+        &self,
+        slot: &str,
+        destination: &Url,
+        expected: Option<&Entry>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Entry> {
         check_quote_name(slot)?;
         if !is_slot(slot) || self.in_recycle_directory(destination) {
             return Err(io::Error::other(
@@ -226,6 +248,11 @@ impl Session {
                 "Der Papierkorbeintrag enthält keine eindeutig wiederherstellbare Datei oder keinen eindeutigen Ordner.",
             ));
         };
+        if expected.is_some_and(|expected| expected != entry) {
+            return Err(io::Error::other(
+                "Der Papierkorbeintrag wurde inzwischen geändert.",
+            ));
+        }
         self.move_checked(&parent, entry, destination, cancel)?;
         // Once published, cleanup of an empty container must not undo the restore.
         let _ = self.delete_sync_entry(&bin, &slot_entry, cancel);

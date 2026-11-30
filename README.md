@@ -9,9 +9,9 @@ Arco Commander ist ein Zwei-Fenster-Dateimanager für Windows, geschrieben in Ru
 
 ## Download
 
-[**Arco Commander 1.8.0 für Windows x64 herunterladen**](https://github.com/Mucumba77/arco-commander/releases/download/v1.8.0/arco-commander-v1.8.0-windows-x64.zip)
+[**Arco Commander 1.9.0 für Windows x64 herunterladen**](https://github.com/Mucumba77/arco-commander/releases/download/v1.9.0/arco-commander-v1.9.0-windows-x64.zip)
 
-Das portable ZIP ist für Windows 10 22H2 und Windows 11 vorgesehen. Entpacke es vollständig und starte `arco-commander.exe`. Das Paket enthält beide Plugin-Hosts, das ZIP-SFX-Modul, den 7-Zip-Konsolenadapter, `arco-net.exe`, die .NET-/COM-Bibliothek, die Kurzanleitung und Drittanbieterhinweise. Es ist unsigniert. [Release-Hinweise und SHA-256-Prüfsumme](https://github.com/Mucumba77/arco-commander/releases/tag/v1.8.0)
+Das portable ZIP ist für Windows 10 22H2 und Windows 11 vorgesehen. Entpacke es vollständig und starte `arco-commander.exe`. Das Paket enthält beide Plugin-Hosts, das ZIP-SFX-Modul, den 7-Zip-Konsolenadapter, `arco-net.exe`, die .NET-/COM-Bibliothek, die Kurzanleitung und Drittanbieterhinweise. Es ist unsigniert. [Release-Hinweise und SHA-256-Prüfsumme](https://github.com/Mucumba77/arco-commander/releases/tag/v1.9.0)
 
 Für ein Update entpacke die neue Version in einen eigenen Ordner. Arco verwendet das bisherige Standardprofil weiter. Bei Verwendung von `--portable` übernimm zusätzlich die Profildatei `arco-commander.json` aus dem bisherigen Programmordner.
 
@@ -42,7 +42,11 @@ Mit **Eigenes Fenster** öffnest du die Dateivorschau im separaten Lister. Dort 
 
 ![Arco Lister mit der Projektübersicht aus den Beispieldateien](docs/screenshots/lister.jpg)
 
-## Neu in Version 1.8.0
+## Neu in Version 1.9.0
+
+Arco öffnet WinSCP-verschlüsselte SFTP-Ordner direkt im Dateifenster. Unterbrochene Uploads lassen sich auch beim Überschreiben fortsetzen. Netzwerkprofile speichern eigene Cache-Laufzeiten. Ganze Ordnerbäume können als verschlüsselte Pakete übertragen werden. [Netzwerk-Anleitung](docs/SFTP.md) · [Automatisierung](docs/AUTOMATISIERUNG.md) · [Änderungshistorie](CHANGELOG.md)
+
+### Stand bis Version 1.8.0
 
 Bei FTP-Kopien über **F5** kannst du den direkten FXP-Datenweg über IPv4 oder IPv6 wählen. Der Transfermanager verarbeitet unabhängige Netzwerkaufträge parallel und SFTP kann unterbrochene Downloads in mehreren gespeicherten Teilbereichen fortsetzen. Arbeitsbereiche speichern beide Tab-Leisten. Server-Prüfsummen, rekursive Rechte, weitere Proxy- und Anmeldeoptionen sowie S3-Versionierung und fortsetzbare Multipart-Uploads sind integriert. [FTP-Anleitung](docs/FTP.md) · [Netzwerk-Anleitung](docs/SFTP.md) · [Änderungshistorie](CHANGELOG.md)
 

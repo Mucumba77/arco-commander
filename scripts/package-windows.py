@@ -100,6 +100,9 @@ def write_notices(stage, packages):
     for (name, version), package in sorted(packages.items()):
         crate = Path(package["manifest_path"]).parent
         files = {path for path in crate.iterdir() if path.is_file() and LICENSE_NAME.match(path.name)}
+        bundled = {"curl-sys": "curl/COPYING", "libz-sys": "src/zlib/LICENSE"}.get(name)
+        if bundled and (crate / bundled).is_file():
+            files.add(crate / bundled)
         for folder in (crate / "LICENSES", crate / "licenses"):
             if folder.is_dir():
                 files.update(path for path in folder.iterdir() if path.is_file())
