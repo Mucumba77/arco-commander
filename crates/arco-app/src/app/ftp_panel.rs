@@ -138,9 +138,12 @@ pub(super) fn search_remote(
 
 pub(super) fn read_panel(
     location: &FtpLocation,
+    refresh: bool,
     cancel: &AtomicBool,
 ) -> io::Result<LoadedDirectory> {
-    let listing = location.session.list(&location.directory, cancel)?;
+    let listing = location
+        .session
+        .list_for_navigation(&location.directory, refresh, cancel)?;
     let mut directory = Directory {
         entries: Vec::new(),
         errors: Vec::new(),
@@ -1260,6 +1263,11 @@ impl App {
             .ok_or_else(|| io::Error::other("Wähle ein FTP- oder SFTP-Dateifenster."))?;
         let session = &ftp.location.session;
         let directory = &ftp.location.directory;
+        if as_url && session.is_winscp_encrypted() {
+            return Err(io::Error::other(
+                "Sitzungs-URLs benötigen die normale SFTP-Ansicht.",
+            ));
+        }
         let mut addresses = tab
             .selected_paths()
             .iter()
@@ -1584,6 +1592,14 @@ impl App {
                 return Ok(location.at(directory));
             }
             if value.starts_with('/') {
+                if location.session.is_winscp_encrypted() {
+                    let directory = if value == "/" {
+                        location.session.initial_directory()
+                    } else {
+                        location.session.directory(value)?
+                    };
+                    return Ok(location.at(directory));
+                }
                 location.directory = location.session.directory("/")?;
             }
             for part in value.split('/').filter(|part| !part.is_empty()) {
@@ -1661,10 +1677,11 @@ impl App {
         let description =
             super::JobDescription::new(crate::OperationKind::Ftp, name.clone(), String::new());
         self.start_operation_job("Linkziel öffnen …", false, description, move |job| {
-            let target =
-                location
-                    .session
-                    .resolve_remote_link(&location.directory, &name, &job.cancel)?;
+            let target = location.session.resolve_remote_link_for_navigation(
+                &location.directory,
+                &name,
+                &job.cancel,
+            )?;
             Ok(Outcome::RemoteLinkResolved {
                 side,
                 request,
@@ -2188,7 +2205,7 @@ mod tests {
         assert_eq!(report.completed, 0);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
 
-        let pane = read_panel(&location, &cancel).unwrap();
+        let pane = read_panel(&location, false, &cancel).unwrap();
         assert!(
             pane.directory
                 .entries
@@ -2247,7 +2264,7 @@ mod tests {
             .session
             .create_sync_directory(&panel.directory, "erster Ordner", &cancel)
             .unwrap();
-        let listing = read_panel(&panel, &cancel).unwrap();
+        let listing = read_panel(&panel, false, &cancel).unwrap();
         assert_eq!(listing.directory.entries[0].kind, Kind::Directory);
         let entry = &listing.ftp.as_ref().unwrap().listing.entries[0];
         panel
@@ -2266,7 +2283,7 @@ mod tests {
             .session
             .upload(&child, &file, "file.txt", false, &cancel)
             .unwrap();
-        let fresh = read_panel(&panel, &cancel).unwrap();
+        let fresh = read_panel(&panel, true, &cancel).unwrap();
         let selected = &fresh.ftp.as_ref().unwrap().listing.entries[0];
         let mut progress = Vec::new();
         let report = delete_selection(
@@ -2282,7 +2299,7 @@ mod tests {
         assert_eq!(progress.first(), Some(&(0, 2)));
         assert_eq!(progress.last(), Some(&(2, 2)));
         assert!(
-            read_panel(&panel, &cancel)
+            read_panel(&panel, false, &cancel)
                 .unwrap()
                 .directory
                 .entries

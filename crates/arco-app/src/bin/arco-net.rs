@@ -213,8 +213,10 @@ enum Command<'a> {
     LocalPwd,
     LocalList(Option<&'a str>),
     Echo(Vec<&'a str>),
-    FailOnNoMatch(bool),
+    Options,
+    FailOnNoMatch(Option<bool>),
     List(Option<&'a str>),
+    Refresh,
     Call(CallSource<'a>, Vec<&'a str>),
     Stat(&'a str),
     UnixMetadata(&'a str, ftp::UnixMetadata, bool),
@@ -228,6 +230,7 @@ enum Command<'a> {
     GetUrl(Transfer<'a>),
     PutEncrypted(&'a str, &'a str),
     GetEncrypted(&'a str, &'a str, Option<&'a str>),
+    WinScpEncryption(Option<&'a str>),
     Mkdir(&'a str),
     ReadLink(&'a str),
     CreateLink(&'a str, &'a str, ftp::RemoteLinkKind),
@@ -269,11 +272,14 @@ fn parse(words: &[String]) -> io::Result<Option<Command<'_>>> {
         ["lls"] => Command::LocalList(None),
         ["lls", pattern] => Command::LocalList(Some(pattern)),
         ["echo", message @ ..] => Command::Echo(message.to_vec()),
+        ["option"] => Command::Options,
+        ["option", "failonnomatch"] => Command::FailOnNoMatch(None),
         ["option", "failonnomatch", state @ ("on" | "off")] => {
-            Command::FailOnNoMatch(*state == "on")
+            Command::FailOnNoMatch(Some(*state == "on"))
         }
         ["ls" | "dir"] => Command::List(None),
         ["ls" | "dir", path] => Command::List(Some(path)),
+        ["refresh"] => Command::Refresh,
         ["call" | "!", "-template", template, files @ ..] => {
             network_commands::validate_selection(template, files)?;
             Command::Call(CallSource::Template(template), files.to_vec())
@@ -314,6 +320,8 @@ fn parse(words: &[String]) -> io::Result<Option<Command<'_>>> {
         ["get-encrypted", source, password_env, folder] => {
             Command::GetEncrypted(source, password_env, Some(folder))
         }
+        ["encryption", "winscp", key_env] => Command::WinScpEncryption(Some(key_env)),
+        ["encryption", "off"] => Command::WinScpEncryption(None),
         ["mkdir", name] => Command::Mkdir(name),
         ["readlink", name] => Command::ReadLink(name),
         ["ln" | "symlink", target, name] => {
@@ -390,11 +398,11 @@ fn encryption_passphrase(variable: &str) -> io::Result<Zeroizing<String>> {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
         return Err(invalid(
-            "Gib den Namen einer Umgebungsvariablen für die Passphrase an.",
+            "Gib den Namen einer Umgebungsvariablen für den Schlüssel oder die Passphrase an.",
         ));
     }
     std::env::var(variable).map(Zeroizing::new).map_err(|_| {
-        invalid("Die Umgebungsvariable mit der Passphrase fehlt oder enthält kein Unicode.")
+        invalid("Die Umgebungsvariable mit dem Schlüssel oder der Passphrase fehlt oder enthält kein Unicode.")
     })
 }
 
@@ -411,6 +419,7 @@ struct Transfer<'a> {
     latest: bool,
     fail_on_no_match: bool,
     resume: bool,
+    overwrite: bool,
     recursive: bool,
 }
 
@@ -431,6 +440,7 @@ impl<'a> Transfer<'a> {
             latest: false,
             fail_on_no_match: false,
             resume: false,
+            overwrite: false,
             recursive: false,
         };
         let mut args = args.iter().copied().peekable();
@@ -493,6 +503,10 @@ impl<'a> Transfer<'a> {
                 }
                 if arg == "-resume" {
                     transfer.resume = true;
+                    continue;
+                }
+                if allow_batch && arg == "-overwrite" {
+                    transfer.overwrite = true;
                     continue;
                 }
                 if allow_batch && arg == "-recursive" {
@@ -643,6 +657,15 @@ impl<'a> Transfer<'a> {
     ) -> io::Result<()> {
         if self.resume {
             if session.is_sftp() {
+                if self.overwrite {
+                    return session.upload_sftp_resuming_overwrite(
+                        directory,
+                        source,
+                        name,
+                        cancel,
+                        |_| {},
+                    );
+                }
                 return session.upload_sftp_resuming(directory, source, name, cancel, |_| {});
             }
             if session.security() == ftp::Security::S3 {
@@ -919,11 +942,16 @@ fn execute(
             return Ok(json!({"local": local}));
         }
         Command::LocalPwd => return Ok(json!({"local": local})),
-        Command::LocalList(pattern) => return list_local(local, pattern),
+        Command::LocalList(pattern) => return list_local(local, pattern, remote.fail_on_no_match),
         Command::Echo(message) => return Ok(json!({"message": message.join(" ")})),
+        Command::Options => {
+            return Ok(json!({"options": {"failonnomatch": remote.fail_on_no_match}}));
+        }
         Command::FailOnNoMatch(enabled) => {
-            remote.fail_on_no_match = enabled;
-            return Ok(json!({"option": "failonnomatch", "enabled": enabled}));
+            if let Some(enabled) = enabled {
+                remote.fail_on_no_match = enabled;
+            }
+            return Ok(json!({"option": "failonnomatch", "enabled": remote.fail_on_no_match}));
         }
         _ => (),
     }
@@ -945,7 +973,32 @@ fn execute(
     let (session, directory) = &mut remote.endpoint;
     match command {
         Command::Pwd => Ok(json!({"remote": Session::directory_path(directory)})),
-        Command::List(path) => list_remote(session, directory, path, fail_on_no_match, cancel),
+        Command::WinScpEncryption(key_variable) => {
+            let (next, root) = if let Some(variable) = key_variable {
+                let key = encryption_passphrase(variable)?;
+                (
+                    session.with_winscp_encryption(directory, &key)?,
+                    directory.clone(),
+                )
+            } else {
+                if !session.is_winscp_encrypted() {
+                    return Err(invalid("Die verschlüsselte Ansicht ist nicht aktiv."));
+                }
+                session.clear_directory_cache();
+                (
+                    session.without_winscp_encryption(),
+                    session.initial_directory(),
+                )
+            };
+            next.list(&root, cancel)?;
+            *session = Arc::new(next);
+            *directory = root;
+            Ok(json!({"encryption": if key_variable.is_some() { "winscp" } else { "off" }}))
+        }
+        Command::List(path) => {
+            list_remote(session, directory, path, false, fail_on_no_match, cancel)
+        }
+        Command::Refresh => list_remote(session, directory, None, true, fail_on_no_match, cancel),
         Command::Call(source, files) => {
             let templated = !matches!(source, CallSource::Direct(_));
             if session.security().is_ssh() {
@@ -1074,14 +1127,33 @@ fn execute(
             Ok(json!({"checksum": digest, "algorithm": algorithm, "name": name}))
         }
         Command::Cd(path) => {
-            let next = if path == ".." {
+            let mut next = if path == ".." {
                 session.parent_directory(directory)?
             } else if path.starts_with('/') {
                 session.directory(path)?
             } else {
                 session.relative_directory(directory, Path::new(path))?
             };
-            session.list(&next, cancel)?;
+            if session.is_winscp_encrypted() && next != session.initial_directory() {
+                let parent = session.parent_directory(&next)?;
+                let name =
+                    Session::directory_name(&next).ok_or_else(|| invalid("Serverordner fehlt."))?;
+                if session
+                    .list_for_navigation(&parent, false, cancel)?
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == name && entry.symlink)
+                {
+                    next =
+                        match session.resolve_remote_link_for_navigation(&parent, &name, cancel)? {
+                            ftp::ResolvedLink::Directory(directory) => directory,
+                            ftp::ResolvedLink::File(..) => {
+                                return Err(invalid("Das Linkziel ist kein Serverordner."));
+                            }
+                        };
+                }
+            }
+            session.list_for_navigation(&next, false, cancel)?;
             *directory = next;
             Ok(json!({"remote": Session::directory_path(directory)}))
         }
@@ -1170,6 +1242,17 @@ fn execute(
         }
         Command::Put(mut transfer) => {
             transfer.fail_on_no_match |= fail_on_no_match;
+            if transfer.overwrite
+                && (!transfer.resume
+                    || !session.is_winscp_encrypted()
+                    || transfer.recursive
+                    || transfer.is_batch(true, local)
+                    || local.join(transfer.source).is_dir())
+            {
+                return Err(invalid(
+                    "-overwrite benötigt -resume und eine einzelne Datei in der verschlüsselten SFTP-Ansicht.",
+                ));
+            }
             if transfer.recursive || transfer.sources().any(|source| local.join(source).is_dir()) {
                 return transfer.upload_tree(
                     profile,
@@ -1204,6 +1287,9 @@ fn execute(
             Ok(json!({"uploaded": name}))
         }
         Command::Get(mut transfer) => {
+            if transfer.overwrite {
+                return Err(invalid("-overwrite gilt beim fortsetzbaren Upload."));
+            }
             transfer.fail_on_no_match |= fail_on_no_match;
             if transfer.recursive || transfer.sources().any(|source| source.ends_with('/')) {
                 return transfer.download_tree(
@@ -1243,6 +1329,22 @@ fn execute(
             }
             let (session, target) =
                 transfer.download_destination(profile, session, &parent, local, &name)?;
+            let (parent, name) = if session.is_winscp_encrypted()
+                && session
+                    .list(&parent, cancel)?
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == name && entry.symlink)
+            {
+                match session.resolve_remote_link(&parent, &name, cancel)? {
+                    ftp::ResolvedLink::File(directory, entry) => (directory, entry.name),
+                    ftp::ResolvedLink::Directory(_) => {
+                        return Err(invalid("Öffne zuerst den verknüpften Serverordner."));
+                    }
+                }
+            } else {
+                (parent, name)
+            };
             transfer.download_file(&session, &parent, &name, &target, cancel)?;
             Ok(json!({"downloaded": target}))
         }
@@ -1254,6 +1356,7 @@ fn list_remote(
     session: &Session,
     current: &Url,
     requested: Option<&str>,
+    refresh: bool,
     fail_on_no_match: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Value> {
@@ -1273,7 +1376,7 @@ fn list_remote(
         };
         (directory, None)
     };
-    let listing = session.list(&directory, cancel)?;
+    let listing = session.list_for_navigation(&directory, refresh, cancel)?;
     let entries = listing
         .entries
         .iter()
@@ -1286,7 +1389,7 @@ fn list_remote(
     Ok(json!({"entries": entries}))
 }
 
-fn list_local(current: &Path, pattern: Option<&str>) -> io::Result<Value> {
+fn list_local(current: &Path, pattern: Option<&str>, fail_on_no_match: bool) -> io::Result<Value> {
     let requested = pattern.map_or_else(|| current.to_path_buf(), |path| current.join(path));
     let (directory, mask) = if let Some(mask) = requested
         .file_name()
@@ -1313,6 +1416,9 @@ fn list_local(current: &Path, pattern: Option<&str>) -> io::Result<Value> {
             .ok()
             .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339());
         entries.push((name, metadata.is_dir(), metadata.len(), modified));
+    }
+    if entries.is_empty() && mask.is_some() && fail_on_no_match {
+        return Err(invalid("Die lokale Dateimaske hat keine Treffer."));
     }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let entries = entries
@@ -1478,6 +1584,40 @@ mod tests {
         assert!(parse(&reserved).is_err());
     }
     use super::*;
+
+    #[test]
+    fn fail_on_no_match_options_and_local_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut current = tmp.path().to_path_buf();
+        let mut sessions = RemoteSessions::default();
+        let profile = Profile::default();
+        let cancel = AtomicBool::new(false);
+        let mut run = |line| {
+            let words = words(line).unwrap();
+            let command = parse(&words).unwrap().unwrap();
+            execute(
+                command,
+                &profile,
+                &mut sessions,
+                &mut current,
+                None,
+                &cancel,
+            )
+        };
+        assert_eq!(run("option").unwrap()["options"]["failonnomatch"], false);
+        assert_eq!(run("lls *.txt").unwrap()["entries"], json!([]));
+        assert_eq!(run("option failonnomatch on").unwrap()["enabled"], true);
+        assert_eq!(run("option failonnomatch").unwrap()["enabled"], true);
+        assert_eq!(run("lls").unwrap()["entries"], json!([]));
+        assert!(run("lls *.txt").is_err());
+        std::fs::write(tmp.path().join("sample.txt"), "sample").unwrap();
+        assert_eq!(
+            run("lls *.txt").unwrap()["entries"][0]["name"],
+            "sample.txt"
+        );
+        assert_eq!(run("option failonnomatch off").unwrap()["enabled"], false);
+        assert_eq!(run("lls *.csv").unwrap()["entries"], json!([]));
+    }
 
     #[test]
     fn script_paths_preserve_backslashes_spaces_and_comments() {

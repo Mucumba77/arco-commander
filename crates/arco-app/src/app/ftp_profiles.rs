@@ -9,7 +9,7 @@ use arco_core::profile::{
 };
 use arco_core::session_url::{self, SessionLink};
 use arco_windows::ftp::{Connection, Url};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
@@ -103,6 +103,53 @@ fn validate_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn prepare_network_import(
+    sites: Vec<arco_core::winscp::ImportedSite>,
+    existing: &BTreeMap<String, FtpProfile>,
+) -> Vec<(String, io::Result<Option<FtpProfile>>)> {
+    let mut names: BTreeSet<_> = existing.keys().map(|name| name.to_lowercase()).collect();
+    let referenced: BTreeSet<_> = sites
+        .iter()
+        .filter_map(|(_, site)| site.as_ref().ok()?.ssh_jump.clone())
+        .collect();
+    let mut proposals: Vec<_> = sites
+        .into_iter()
+        .map(|(name, site)| {
+            let site = validate_name(&name)
+                .and(site)
+                .map(|profile| names.insert(name.to_lowercase()).then_some(profile));
+            (name, site)
+        })
+        .collect();
+    if referenced.is_empty() {
+        return proposals;
+    }
+
+    // Resolve routes entirely within this import. A skipped hop must never bind
+    // to an unrelated, already saved profile with the same name.
+    let candidates: BTreeMap<_, _> = proposals
+        .iter()
+        .filter_map(|(name, site)| Some((name.clone(), site.as_ref().ok()?.as_ref()?.clone())))
+        .collect();
+    let mut retained = BTreeSet::new();
+    for (name, site) in &mut proposals {
+        if let Ok(Some(profile)) = site
+            && !referenced.contains(name)
+        {
+            match jump_profiles(name, profile, &candidates) {
+                Ok(hops) => retained.extend(hops.into_iter().map(|(name, _)| name.to_owned())),
+                Err(error) => *site = Err(error),
+            }
+        }
+    }
+    for (name, site) in &mut proposals {
+        if matches!(site, Ok(Some(_))) && referenced.contains(name) && !retained.contains(name) {
+            *site = Err(invalid("Das zugehörige Zielprofil wird übersprungen."));
+        }
+    }
+    proposals
+}
+
 pub(super) fn connection_folder(value: &str) -> io::Result<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -160,6 +207,16 @@ fn folder_visible(filter: Option<&str>, folder: &str) -> bool {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn cache_seconds(value: &str) -> io::Result<u32> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    value
+        .parse()
+        .map_err(|_| invalid("Cache-Laufzeiten müssen zwischen 0 und 3600 Sekunden liegen."))
 }
 
 fn profile_from_tc(site: TcFtpSite) -> io::Result<FtpProfile> {
@@ -407,6 +464,9 @@ impl App {
             .as_ref()
             .ok_or_else(|| invalid("Öffne zuerst einen Serverordner."))?;
         let location = &remote.location;
+        if location.session.is_winscp_encrypted() {
+            return Err(invalid("Sitzungs-URLs benötigen die normale SFTP-Ansicht."));
+        }
         let target = if file {
             let paths = tab.selected_paths();
             let [path] = paths.as_slice() else {
@@ -606,6 +666,8 @@ impl App {
                 recycle_remote: profile.recycle_remote,
                 recycle_overwrites: profile.recycle_overwrites,
                 synchronize_browsing: profile.synchronize_browsing,
+                listing_cache_seconds: profile.directory_cache.listing_seconds.to_string().into(),
+                path_cache_seconds: profile.directory_cache.path_seconds.to_string().into(),
                 transfer_mode: match profile.transfer.mode {
                     arco_core::profile::FtpTransferMode::Binary => 0,
                     arco_core::profile::FtpTransferMode::Text => 1,
@@ -941,6 +1003,10 @@ impl App {
             recycle_remote: data.recycle_remote && data.security != 6,
             recycle_overwrites: data.recycle_overwrites && data.security == 3,
             synchronize_browsing: data.synchronize_browsing,
+            directory_cache: arco_core::profile::NetworkDirectoryCache {
+                listing_seconds: cache_seconds(data.listing_cache_seconds.as_str())?,
+                path_seconds: cache_seconds(data.path_cache_seconds.as_str())?,
+            },
             transfer: arco_core::profile::FtpTransfer {
                 mode: match data.transfer_mode {
                     1 => arco_core::profile::FtpTransferMode::Text,
@@ -1587,7 +1653,7 @@ impl App {
             let Location::Ftp(ftp) = &location else {
                 unreachable!()
             };
-            let directory = super::ftp_panel::read_panel(ftp, &job.cancel)?;
+            let directory = super::ftp_panel::read_panel(ftp, false, &job.cancel)?;
             let navigation = if let MountDestination::Link(Some(file)) = destination {
                 directory
                     .ftp
@@ -1978,19 +2044,12 @@ impl App {
     }
 
     fn review_network_import(&mut self, sites: Vec<arco_core::winscp::ImportedSite>, title: &str) {
-        let mut names: std::collections::BTreeSet<_> = self
-            .profile
-            .ftp_profiles
-            .keys()
-            .map(|name| name.to_lowercase())
-            .collect();
         let mut profiles = BTreeMap::new();
         let mut report = String::new();
         let mut rows = Vec::new();
-        for (name, imported) in sites {
-            let imported = validate_name(&name).and(imported);
+        for (name, imported) in prepare_network_import(sites, &self.profile.ftp_profiles) {
             match imported {
-                Ok(mut profile) if names.insert(name.to_lowercase()) => {
+                Ok(Some(mut profile)) => {
                     if profile.folder.is_empty()
                         && let Some((prefix, _)) = name.rsplit_once('/')
                         && let Ok(folder) = connection_folder(prefix)
@@ -2007,6 +2066,17 @@ impl App {
                         FtpSecurity::S3 => "S3",
                     };
                     let mut detail = profile.address.clone();
+                    if let Some(jump) = &profile.ssh_jump {
+                        let _ = write!(
+                            detail,
+                            " · {} {jump}",
+                            crate::locale::tr("SSH-Sprungserver")
+                        );
+                    }
+                    if profile.security.is_ssh() && profile.user.is_empty() {
+                        detail.push_str(" · ");
+                        detail.push_str(crate::locale::tr("SSH-Benutzernamen ergänzen"));
+                    }
                     if profile.ssh_kerberos_kex {
                         detail.push_str(" · ");
                         detail.push_str(crate::locale::tr("GSSAPI-Schlüsselaustausch verlangen"));
@@ -2029,7 +2099,7 @@ impl App {
                     });
                     profiles.insert(name, profile);
                 }
-                Ok(_) => {
+                Ok(None) => {
                     let _ = writeln!(report, "Überspringen: {name} · Name bereits vorhanden");
                     rows.push(crate::ReviewRow {
                         primary: name.as_str().into(),
@@ -2047,7 +2117,9 @@ impl App {
                     let _ = writeln!(report, "Überspringen: {label} · {error}");
                     rows.push(crate::ReviewRow {
                         primary: label.into(),
-                        detail: error.to_string().into(),
+                        detail: crate::locale::message(&error.to_string())
+                            .into_owned()
+                            .into(),
                         secondary: crate::locale::tr("Überspringen").into(),
                         kind: "error".into(),
                     });
@@ -2083,7 +2155,17 @@ impl App {
                 "Mindestens ein Importname ist inzwischen vergeben.",
             ));
         }
-        let first = imported.keys().next().cloned();
+        for (name, profile) in &imported {
+            jump_profiles(name, profile, &imported)?;
+        }
+        let jumps: BTreeSet<_> = imported
+            .values()
+            .filter_map(|profile| profile.ssh_jump.as_deref())
+            .collect();
+        let first = imported
+            .keys()
+            .find(|name| !jumps.contains(name.as_str()))
+            .cloned();
         let count = imported.len();
         profiles.extend(imported);
         self.commit_ftp_profiles(profiles)?;
@@ -2100,6 +2182,42 @@ fn proxy_uses_user_id_only(profile: &FtpProfile) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_import_skips_routes_with_conflicts_instead_of_reusing_saved_hops() {
+        let ssh = |jump: Option<&str>| FtpProfile {
+            security: FtpSecurity::Sftp,
+            ssh_jump: jump.map(str::to_owned),
+            ..Default::default()
+        };
+        let sites = || {
+            vec![
+                ("First".into(), Ok(ssh(None))),
+                ("Second".into(), Ok(ssh(Some("First")))),
+                ("Target".into(), Ok(ssh(Some("Second")))),
+                ("Direct".into(), Ok(ssh(None))),
+            ]
+        };
+        let review = prepare_network_import(sites(), &BTreeMap::new());
+        assert!(
+            review
+                .iter()
+                .all(|(_, profile)| matches!(profile, Ok(Some(_))))
+        );
+
+        let existing = BTreeMap::from([("fIrSt".into(), ssh(None))]);
+        let review = prepare_network_import(sites(), &existing);
+        assert!(matches!(review[0].1, Ok(None)));
+        assert!(review[1].1.is_err());
+        assert!(review[2].1.is_err());
+        assert!(matches!(review[3].1, Ok(Some(_))));
+
+        let existing = BTreeMap::from([("Target".into(), ssh(None))]);
+        let review = prepare_network_import(sites(), &existing);
+        assert!(review[0].1.is_err());
+        assert!(review[1].1.is_err());
+        assert!(matches!(review[2].1, Ok(None)));
+    }
+
     #[test]
     fn profile_folder_filter_includes_nested_folders_and_preserves_profile_names() {
         use super::*;

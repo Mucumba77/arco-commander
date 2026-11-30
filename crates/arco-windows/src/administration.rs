@@ -131,7 +131,7 @@ pub fn local_shares() -> io::Result<Vec<LocalShare>> {
     Ok(shares)
 }
 
-fn current_account_sid() -> io::Result<String> {
+pub(crate) fn current_account_sid() -> io::Result<String> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());

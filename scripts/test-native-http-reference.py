@@ -52,10 +52,22 @@ def serve(app, tls=None):
         server.server_close()
 
 
+class StagedDavBody(LimitedStream):
+    def on_disconnect(self, error=None):
+        # WsgiDAV closes the resource when the body ends. Model servers that
+        # retain a partial resource after disconnect so Arco must delete it.
+        self.limit = self._pos
+
+
 def bounded_dav_input(app):
     def request(environ, start_response):
         if environ.get("CONTENT_LENGTH"):
-            environ["wsgi.input"] = LimitedStream(environ["wsgi.input"], int(environ["CONTENT_LENGTH"]))
+            staged_put = (
+                environ["REQUEST_METHOD"] == "PUT"
+                and Path(environ["PATH_INFO"]).name.startswith(".arco-dav-")
+            )
+            body = StagedDavBody if staged_put else LimitedStream
+            environ["wsgi.input"] = body(environ["wsgi.input"], int(environ["CONTENT_LENGTH"]))
         return app(environ, start_response)
     return request
 
@@ -193,6 +205,8 @@ class MultipartProbe:
                     environ["QUERY_STRING"] = urlencode(query, doseq=True)
                 elif method == "DELETE":
                     self.events.append((name, "abort", upload_id))
+                elif method == "POST" and name.startswith("resume tree/"):
+                    assert environ.get("HTTP_IF_NONE_MATCH") == "*"
             return app(environ, start_response)
         return request
 
@@ -455,6 +469,10 @@ def encrypted_transfers(executable, work, dav_url, s3_url):
     profile.write_text(json.dumps({"ftp_profiles": profiles}), encoding="utf-8")
     source = work / "Prüfdatei.txt"
     source.write_bytes(b"Confidential synthetic reference data.\x00" * 4000)
+    tree = work / "Prüfbaum"
+    (tree / "Innen" / "Leer").mkdir(parents=True)
+    (tree / "Innen" / source.name).write_bytes(source.read_bytes())
+    (tree / "Null.txt").touch()
     env = dict(os.environ, ARCO_REFERENCE_LOGIN="fixture-only",
                ARCO_REFERENCE_PASSPHRASE="synthetic-reference-passphrase")
 
@@ -478,7 +496,15 @@ def encrypted_transfers(executable, work, dav_url, s3_url):
         assert source.name not in name
         event = run(provider, f"get-encrypted {name} ARCO_REFERENCE_PASSPHRASE {destination.name}")
         assert event["encrypted"] and (destination / source.name).read_bytes() == source.read_bytes()
-        print(f"{provider} client-side encrypted round trip passed")
+        event = run(provider, f'put-encrypted "{tree.name}" ARCO_REFERENCE_PASSPHRASE')
+        name = event["uploaded"]
+        assert event["encrypted"] and name.endswith(".arco.age") and tree.name not in name
+        event = run(provider, f"get-encrypted {name} ARCO_REFERENCE_PASSPHRASE {destination.name}")
+        restored = destination / tree.name
+        assert event["encrypted"] and (restored / "Innen" / "Leer").is_dir()
+        assert (restored / "Innen" / source.name).read_bytes() == source.read_bytes()
+        assert (restored / "Null.txt").read_bytes() == b""
+        print(f"{provider} client-side encrypted file and tree round trips passed")
 
 
 def run_dav_script(executable, work, profile, *commands, authenticated_password=False, expected=0):
@@ -782,6 +808,29 @@ def reference_multipart_resume(executable, root, s3_url, probe):
     assert not list(receipts.glob("*.json"))
     assert len([item for item in probe.events if item[:2] == ("discarded.bin", "abort")]) == 1
     print("S3 multipart survived a failed part and new processes, paged confirmed parts, and preserved a conflicting object")
+
+    tree = work / "resume tree"
+    (tree / "nested" / "empty").mkdir(parents=True)
+    (tree / "complete.txt").write_bytes(b"already uploaded")
+    (tree / "nested" / "large.bin").write_bytes(source.read_bytes())
+    put_tree = 'put -recursive -resume "resume tree" .'
+    assert "HTTP 503" in run(put_tree, expected=1)
+    assert len(list(receipts.glob("*.json"))) == 1
+    result = run(put_tree)[-1]
+    assert result["completed"] == result["skipped"] == 1, result
+    assert run(put_tree)[-1] == {"uploaded": [], "completed": 0, "skipped": 2}
+    assert not list(receipts.glob("*.json"))
+    name = "resume tree/nested/large.bin"
+    assert [(action, field) for key, action, field in probe.events if key == name] == activity
+    run(f'get "{name}" tree-result.bin')
+    assert (work / "tree-result.bin").read_bytes() == source.read_bytes()
+    (tree / "complete.txt").write_bytes(b"x" * len(b"already uploaded"))
+    (tree / "new.txt").write_bytes(b"unexpected additional file")
+    assert "Quellinhalt" in run(put_tree, expected=1)
+    run('get "resume tree/complete.txt" preserved.txt')
+    assert (work / "preserved.txt").read_bytes() == b"already uploaded"
+    assert run('ls "resume tree/new*.txt"')[-1] == {"entries": []}
+    print("S3 recursive resume reused confirmed parts, skipped complete files and protected conflicting objects.")
 
 
 def reference_s3_version_commands(executable, root, s3_url):

@@ -192,6 +192,7 @@ impl App {
                     .map(shortcuts::display)
                     .collect::<Vec<_>>()
                     .join(" / ");
+                let label = crate::locale::tr(label);
                 writeln!(result, "{keys:27} {label}").unwrap();
             }
         }

@@ -1,5 +1,15 @@
 # Änderungen
 
+## 1.9.0 · 30. November 2026
+
+- Arco liest und bearbeitet WinSCP-verschlüsselte SFTP-Ordner direkt im Dateifenster. Dazu gehören Arbeitskopien mit Rückübertragung, Ordneranlage, Umbenennen, Abgleich und Klartext-Prüfsummen.
+- Verschlüsselte SFTP-Dateien unterstützen Wiederaufnahme, symbolische Links, den Server-Papierkorb und Wiederherstellung. Beim fortsetzbaren Überschreiben prüft Arco die Teildatei und den bisherigen Zielinhalt vor der Veröffentlichung.
+- Netzwerkprofile speichern getrennte Laufzeiten für Verzeichnislisten und SSH-Pfadauflösungen. F2 und `refresh` laden frisch vom Server. Der WinSCP-Profilimport übernimmt ausdrücklich aktivierte Cache-Optionen.
+- Dateien und ganze Ordnerbäume mit leeren Unterordnern lassen sich als authentifizierte age-Pakete übertragen und wiederherstellen.
+- `arco-net` setzt rekursive FTP-, FTPS- und SFTP-Transfers sowie S3-Ordneruploads fort. Bereits vollständige Dateien werden vor dem Überspringen geprüft.
+- Das einstellbare Live-Durchsatzlimit greift auch bei WebDAV-Uploads und laufenden S3-Multipart-Uploads.
+- Der Import von Netzwerkprofilen berücksichtigt mehrstufige SSH-Sprungserver und unterstützte OpenSSH-`Include`-Einträge. Arco prüft die Hostschlüssel für jede Station.
+
 ## 1.8.0 · 21. November 2026
 
 - Bei F5 zwischen geeigneten FTP-Servern lässt sich der direkte FXP-Weg wählen. Die Kopiervorschau berücksichtigt Ordner, Masken und Zielkonflikte. Der Auftrag erscheint separat im Transfermanager.

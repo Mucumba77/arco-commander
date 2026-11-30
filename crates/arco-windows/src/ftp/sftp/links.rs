@@ -22,6 +22,9 @@ impl Session {
         name: &str,
         cancel: &AtomicBool,
     ) -> io::Result<ResolvedLink> {
+        if let Some(view) = &self.winscp_crypto {
+            return view.resolve_link(self, directory, name, cancel);
+        }
         let link = path(&self.file(directory, name)?)?;
         let (canonical, directory, size) = match self.security() {
             Security::Sftp => {
@@ -109,6 +112,9 @@ impl Session {
         name: &str,
         cancel: &AtomicBool,
     ) -> io::Result<String> {
+        if let Some(view) = &self.winscp_crypto {
+            return view.link_target(self, directory, name, cancel);
+        }
         let link = path(&self.file(directory, name)?)?;
         match self.security() {
             Security::Sftp => self.sftp_operation(cancel, |wire| wire.read_link(&link)),
@@ -133,6 +139,10 @@ impl Session {
         kind: RemoteLinkKind,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.create_link(self, directory, name, target, kind, cancel);
+        }
         check_target(target)?;
         let link = path(&self.file(directory, name)?)?;
         let folder = path(directory)?;
@@ -205,6 +215,10 @@ impl Session {
         target: &str,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.update_link(self, directory, name, previous, target, cancel);
+        }
         check_target(target)?;
         check_target(previous)?;
         let link = path(&self.file(directory, name)?)?;

@@ -7,6 +7,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tempfile::{NamedTempFile, TempPath};
 
+mod tree_upload;
+pub use tree_upload::FtpResumeUploads;
+
 const OVERLAP: u64 = 64 * 1024;
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -36,6 +39,7 @@ impl Session {
         cancel: &AtomicBool,
         mut progress: impl FnMut(DownloadProgress),
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         if !self.security().is_ftp() || self.is_http_forward_ftp() {
             return Err(super::invalid_input(
                 "Dieser fortsetzbare Upload benötigt FTP oder FTPS.",
@@ -165,15 +169,71 @@ impl Session {
         remote: &str,
         destination: &Path,
         cancel: &AtomicBool,
+        progress: impl FnMut(DownloadProgress),
+    ) -> io::Result<()> {
+        self.download_resuming_checked(directory, remote, destination, cancel, || Ok(()), progress)
+    }
+
+    pub fn download_resuming_checked(
+        &self,
+        directory: &Url,
+        remote: &str,
+        destination: &Path,
+        cancel: &AtomicBool,
+        before_publish: impl Fn() -> io::Result<()>,
         mut progress: impl FnMut(DownloadProgress),
+    ) -> io::Result<()> {
+        if let Some(view) = &self.winscp_crypto {
+            return view.download_resuming(
+                self,
+                directory,
+                remote,
+                destination,
+                cancel,
+                &before_publish,
+                &mut progress,
+            );
+        }
+        self.download_resuming_inner(
+            directory,
+            remote,
+            destination,
+            cancel,
+            false,
+            &mut progress,
+            &|partial| {
+                before_publish()?;
+                check_cancel(cancel)?;
+                publish_checkpoint(partial, destination)
+            },
+        )
+    }
+
+    pub(super) fn download_resuming_inner(
+        &self,
+        directory: &Url,
+        remote: &str,
+        destination: &Path,
+        cancel: &AtomicBool,
+        verified_checkpoint: bool,
+        progress: &mut impl FnMut(DownloadProgress),
+        publish: &dyn Fn(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
         if !(self.is_sftp() || self.security().is_ftp() && !self.is_http_forward_ftp()) {
             return Err(super::invalid_input(
                 "Dieser fortsetzbare Download benötigt FTP, FTPS oder SFTP.",
             ));
         }
-        retry_transfer(cancel, &mut progress, |progress| {
-            self.resume_download(directory, remote, destination, cancel, progress)
+        retry_transfer(cancel, progress, |progress| {
+            self.resume_download(
+                directory,
+                remote,
+                destination,
+                cancel,
+                verified_checkpoint,
+                publish,
+                progress,
+            )
         })
     }
 
@@ -183,6 +243,8 @@ impl Session {
         remote: &str,
         destination: &Path,
         cancel: &AtomicBool,
+        verified_checkpoint: bool,
+        publish: &dyn Fn(&Path) -> io::Result<()>,
         progress: &mut dyn FnMut(DownloadProgress),
     ) -> io::Result<()> {
         let url = self.file(directory, remote)?;
@@ -194,7 +256,14 @@ impl Session {
         }
         let (partial_path, stamp_path) = self.checkpoint_paths(&url, destination)?;
         if self.is_sftp()
-            && self.resume_sftp_segments(&url, destination, &partial_path, cancel, progress)?
+            && self.resume_sftp_segments(
+                &url,
+                &partial_path,
+                cancel,
+                verified_checkpoint,
+                publish,
+                progress,
+            )?
         {
             return Ok(());
         }
@@ -280,11 +349,7 @@ impl Session {
         }
         partial.sync_all()?;
         drop(partial);
-        check_cancel(cancel)?;
-        if let Err(error) = TempPath::try_from_path(&partial_path)?.persist_noclobber(destination) {
-            let _ = error.path.keep();
-            return Err(error.error);
-        }
+        publish(&partial_path)?;
         let _ = fs::remove_file(stamp_path);
         Ok(())
     }
@@ -367,6 +432,14 @@ impl Session {
             parent.join(format!("{basename}.json")),
         ))
     }
+}
+
+pub(super) fn publish_checkpoint(partial: &Path, destination: &Path) -> io::Result<()> {
+    if let Err(error) = TempPath::try_from_path(partial)?.persist_noclobber(destination) {
+        let _ = error.path.keep();
+        return Err(error.error);
+    }
+    Ok(())
 }
 
 pub(super) fn retry_transfer(

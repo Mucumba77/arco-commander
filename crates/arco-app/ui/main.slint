@@ -343,11 +343,11 @@ component SearchCard inherits Rectangle {
                 }
                 FormSection {
                     title: @tr("Suchorte");
-                selection := CheckBox { text: "Nur markierte Dateien und Ordner durchsuchen"; enabled: root.has-selection; }
-                Text { text: root.archive ? "Je Zeile ein relativer Archivpfad. Leer sucht ab dem geöffneten Archivordner." : @tr("Suchorte mit Zeilenumbruch oder Semikolon trennen. @Dateiliste liest UTF-8, UTF-16 oder Windows-1252. Leer sucht im aktiven Ordner."); color: Colors.muted; wrap: word-wrap; }
-                roots := TextEdit { min-height: 68px; max-height: 90px; enabled: !selection.checked; accessible-label: @tr("Suchorte"); }
-                archives := CheckBox { visible: !root.archive; text: @tr("Auch Dateien in Archiven durchsuchen"); }
-                Text { visible: !root.archive && archives.checked; text: @tr("Ein Archiv: Treffer direkt übernehmen. Mehrere Ursprünge: lokale Dateien und passende Archive als Dateiliste übernehmen."); color: Colors.muted; wrap: word-wrap; }
+                    selection := CheckBox { text: @tr("Nur markierte Dateien und Ordner durchsuchen"); enabled: root.has-selection; }
+                    Text { text: root.archive ? @tr("Je Zeile ein relativer Archivpfad. Leer sucht ab dem geöffneten Archivordner.") : @tr("Suchorte mit Zeilenumbruch oder Semikolon trennen. @Dateiliste liest UTF-8, UTF-16 oder Windows-1252. Leer sucht im aktiven Ordner."); color: Colors.muted; wrap: word-wrap; }
+                    roots := TextEdit { min-height: 68px; max-height: 90px; enabled: !selection.checked; accessible-label: @tr("Suchorte"); }
+                    archives := CheckBox { visible: !root.archive; text: @tr("Auch Dateien in Archiven durchsuchen"); }
+                    Text { visible: !root.archive && archives.checked; text: @tr("Ein Archiv: Treffer direkt übernehmen. Mehrere Ursprünge: lokale Dateien und passende Archive als Dateiliste übernehmen."); color: Colors.muted; wrap: word-wrap; }
                 archive-password := LineEdit {
                     visible: root.archive || archives.checked;
                     input-type: password;
@@ -517,6 +517,8 @@ export struct FtpProfileData {
     recycle-remote: bool,
     recycle-overwrites: bool,
     synchronize-browsing: bool,
+    listing-cache-seconds: string,
+    path-cache-seconds: string,
     security: int,
     active: bool,
     listing: int,
@@ -637,7 +639,9 @@ component FtpProfilesCard inherits Rectangle {
         || transfer-preset.current-index != root.data.transfer-preset
         || recycle-remote.checked != root.data.recycle-remote
         || recycle-overwrites.checked != root.data.recycle-overwrites
-        || synchronize-browsing.checked != root.data.synchronize-browsing;
+        || synchronize-browsing.checked != root.data.synchronize-browsing
+        || listing-cache-seconds.text != root.data.listing-cache-seconds
+        || path-cache-seconds.text != root.data.path-cache-seconds;
     callback select(int);
     callback select-folder(int);
     callback operate(string, FtpProfileData, string, string);
@@ -911,6 +915,21 @@ component FtpProfilesCard inherits Rectangle {
                     s3-requester-pays := CheckBox { checked: root.data.s3-requester-pays; text: @tr("Requester Pays akzeptieren"); }
                     Text { visible: s3-requester-pays.checked; text: @tr("Das verwendete AWS-Konto übernimmt die anfallenden Anfrage- und Transferkosten."); color: Colors.muted; wrap: word-wrap; }
                 }
+                FormSection { title: @tr("Verzeichnis-Cache");
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            FieldLabel { text: @tr("Verzeichnislisten (Sekunden)"); }
+                            listing-cache-seconds := LineEdit { text: root.data.listing-cache-seconds; placeholder-text: "0"; accessible-label: @tr("Verzeichnislisten (Sekunden)"); }
+                        }
+                        VerticalLayout {
+                            visible: root.ssh-mode;
+                            FieldLabel { text: @tr("Pfadauflösungen (Sekunden)"); }
+                            path-cache-seconds := LineEdit { text: root.data.path-cache-seconds; placeholder-text: "0"; accessible-label: @tr("Pfadauflösungen (Sekunden)"); }
+                        }
+                    }
+                    Text { text: @tr("0 schaltet den Cache aus. F2 lädt frisch vom Server."); color: Colors.muted; wrap: word-wrap; }
+                }
                 FormSection { title: @tr("Transfervorgaben");
                     FieldLabel { text: @tr("Transfervorgabe"); }
                     transfer-preset := ComboBox { model: root.transfer-names; current-index: root.data.transfer-preset; accessible-label: @tr("Transfervorgabe"); }
@@ -1014,6 +1033,8 @@ component FtpProfilesCard inherits Rectangle {
                             recycle-remote: !root.s3-mode && recycle-remote.checked,
                             recycle-overwrites: security.current-index == 3 && recycle-overwrites.checked,
                             synchronize-browsing: synchronize-browsing.checked,
+                            listing-cache-seconds: listing-cache-seconds.text,
+                            path-cache-seconds: root.ssh-mode ? path-cache-seconds.text : "0",
                             ssh-fingerprint: root.ssh-mode ? ssh-fingerprint.text : "",
                             ssh-private-key: root.ssh-mode && ssh-agent.current-index == 0 ? ssh-private-key.text : "",
                             ssh-agent: root.ssh-mode ? ssh-agent.current-index : 0,
@@ -1068,6 +1089,8 @@ component FtpProfilesCard inherits Rectangle {
                             recycle-remote: !root.s3-mode && recycle-remote.checked,
                             recycle-overwrites: security.current-index == 3 && recycle-overwrites.checked,
                             synchronize-browsing: synchronize-browsing.checked,
+                            listing-cache-seconds: listing-cache-seconds.text,
+                            path-cache-seconds: root.ssh-mode ? path-cache-seconds.text : "0",
                             ssh-fingerprint: root.ssh-mode ? ssh-fingerprint.text : "",
                             ssh-private-key: root.ssh-mode && ssh-agent.current-index == 0 ? ssh-private-key.text : "",
                             ssh-agent: root.ssh-mode ? ssh-agent.current-index : 0,
@@ -1128,6 +1151,8 @@ component FtpProfilesCard inherits Rectangle {
         recycle-remote.checked = root.data.recycle-remote;
         recycle-overwrites.checked = root.data.recycle-overwrites;
         synchronize-browsing.checked = root.data.synchronize-browsing;
+        listing-cache-seconds.text = root.data.listing-cache-seconds;
+        path-cache-seconds.text = root.data.path-cache-seconds;
         security.current-index = root.data.security;
         active.checked = root.data.active;
         listing.current-index = root.data.listing;

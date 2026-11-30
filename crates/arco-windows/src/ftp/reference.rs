@@ -119,7 +119,7 @@ fn area5_fxp_connects_the_servers_directly_over_ipv4_and_ipv6() {
 
 #[test]
 #[ignore = "requires scripts/test-ftp-area5-reference.py"]
-fn area5_ftp_download_updates_the_limit_while_curl_is_running() {
+fn area5_ftp_transfers_update_the_limit_while_curl_is_running() {
     let cert = PathBuf::from(std::env::var_os("ARCO_TEST_FTPS_CA").unwrap());
     for (variable, security) in [
         ("ARCO_TEST_FTP_AREA5", Security::Plain),
@@ -137,6 +137,34 @@ fn area5_ftp_download_updates_the_limit_while_curl_is_running() {
             .authenticate("test-only")
             .unwrap();
         super::rate::tests::check_live_download(&session, &session.initial_directory());
+
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("upload.bin");
+        let downloaded = work.path().join("download.bin");
+        let payload: Vec<_> = (0..128 * 1024).map(|byte| (byte % 251) as u8).collect();
+        fs::write(&source, &payload).unwrap();
+        let limit = TransferLimit::default();
+        limit.set_override_kib(Some(8)).unwrap();
+        let copy = session.with_transfer_limit(limit.clone());
+        let folder = session.initial_directory();
+        let cancel = AtomicBool::new(false);
+        let name = "live-rate-upload.bin";
+        std::thread::scope(|scope| {
+            let uploading = scope.spawn(|| copy.upload(&folder, &source, name, false, &cancel));
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(!uploading.is_finished(), "upload ignored its initial limit");
+            limit.set_override_kib(Some(0)).unwrap();
+            let changed = std::time::Instant::now();
+            uploading.join().unwrap().unwrap();
+            assert!(
+                changed.elapsed() < Duration::from_secs(10),
+                "upload ignored the updated limit"
+            );
+        });
+        session
+            .download(&folder, name, &downloaded, &cancel)
+            .unwrap();
+        assert_eq!(fs::read(downloaded).unwrap(), payload);
     }
 }
 
@@ -213,9 +241,10 @@ fn area5_ftp_resume_recovers_after_connection_loss() {
                 }
             }
         }
+        let adjustable = session.with_transfer_limit(TransferLimit::default());
         for name in ["resume-upload.bin", "resume-ack.bin"] {
             let mut reconnects = 0;
-            session
+            adjustable
                 .upload_resuming_with_progress(&root, &source, name, &cancel, |progress| {
                     if progress.phase == DownloadPhase::Reconnecting {
                         reconnects += 1;
@@ -307,6 +336,33 @@ fn area5_plain_profiles_and_transfer_modes() {
         fs::read_to_string(output).unwrap().replace("\r\n", "\n"),
         String::from_utf8_lossy(payload)
     );
+
+    let text = "Ein Zeilenumbruch\n".repeat(8192);
+    fs::write(&source, text.as_bytes()).unwrap();
+    plain
+        .upload(&root, &source, "live-rate-text.txt", false, &cancel)
+        .unwrap();
+    let limit = TransferLimit::default();
+    limit.set_override_kib(Some(8)).unwrap();
+    let copy = plain.with_transfer_limit(limit.clone());
+    let start = std::time::Instant::now();
+    let mut changed = false;
+    let throttled = work.path().join("throttled.txt");
+    copy.download_text(&root, "live-rate-text.txt", &throttled, &cancel, |update| {
+        if !changed && update.phase == DownloadPhase::Receiving && update.received >= 4096 {
+            assert!(start.elapsed() >= Duration::from_millis(350));
+            assert!(update.received < text.len() as u64);
+            limit.set_override_kib(Some(0)).unwrap();
+            changed = true;
+        }
+    })
+    .unwrap();
+    assert!(changed);
+    assert_eq!(
+        fs::read_to_string(throttled).unwrap(),
+        text.replace('\n', "\r\n")
+    );
+    fs::write(&source, payload).unwrap();
 
     let compressed = connect(ConnectionOptions {
         mode_z: true,

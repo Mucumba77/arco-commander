@@ -44,3 +44,4 @@ pub mod transport_encoding;
 mod uc2_volumes;
 pub mod view_settings;
 pub mod winscp;
+pub mod winscp_crypto;

@@ -508,6 +508,8 @@ Suche abgebrochen	Search cancelled
 Dateiname und Inhalt	File name and content
 Größe, Datum und Attribute	Size, date and attributes
 Suchorte	Search locations
+Nur markierte Dateien und Ordner durchsuchen	Search only selected files and folders
+Je Zeile ein relativer Archivpfad. Leer sucht ab dem geöffneten Archivordner.	Enter one relative archive path per line. Leave blank to search from the open archive folder.
 WDX-Feldbedingungen	WDX field conditions
 Mindestens Bytes	Minimum bytes
 Höchstens Bytes	Maximum bytes
@@ -1395,6 +1397,14 @@ SSH-Zeitlimit in Sekunden	SSH timeout in seconds
 Keepalive in Sekunden	Keepalive in seconds
 Direkte SSH-Verbindung	Direct SSH connection
 SSH-Sprungserver anmelden	Sign in to the SSH jump host
+SSH-Sprungserver	SSH jump host
+SSH-Benutzernamen ergänzen	Add an SSH username
+Das zugehörige Zielprofil wird übersprungen.	The associated target profile is skipped.
+Ungültiger SSH-Sprungserver in OpenSSH ProxyJump.	Invalid SSH jump host in OpenSSH ProxyJump.
+Ein OpenSSH-ProxyCommand muss manuell eingerichtet werden.	An OpenSSH ProxyCommand must be configured manually.
+Dieser WinSCP-SSH-Tunnel muss manuell eingerichtet werden.	This WinSCP SSH tunnel must be configured manually.
+Der WinSCP-SSH-Tunnel enthält keine gültige Serveradresse.	The WinSCP SSH tunnel has no valid server address.
+Der Import mit SSH-Sprungservern überschreitet 2000 Profile.	The import with SSH jump hosts exceeds 2,000 profiles.
 Das ausgewählte SSH-Sprungprofil fehlt.	The selected SSH jump host profile is missing.
 Die SSH-Sprungserverkette enthält einen Kreis.	The SSH jump host chain contains a loop.
 Die SSH-Sprungserverkette darf höchstens acht Server enthalten.	The SSH jump host chain can contain up to eight servers.
@@ -1822,16 +1832,44 @@ Der Pfad liegt außerhalb der gekoppelten Startordner.	The path is outside the l
 Der Gegenordner kann auf diesem Dateisystem nicht geöffnet werden.	The matching folder cannot be opened on this file system.
 Gekoppelten Ordner anlegen	Create matching folder
 Die gekoppelten Dateifenster wurden inzwischen gewechselt.	The linked file panels have changed.
-Datei verschlüsselt hochladen	Upload encrypted file
-Datei verschlüsselt hochladen …	Upload encrypted file…
-Datei entschlüsselt herunterladen	Download and decrypt file
-Datei entschlüsselt herunterladen …	Download and decrypt file…
-Wähle eine einzelne lokale Datei.	Select one local file.
+Datei oder Ordner verschlüsselt hochladen	Encrypt and upload file or folder
+WinSCP-verschlüsselten Ordner öffnen	Open WinSCP-encrypted folder
+WinSCP-verschlüsselten Ordner öffnen …	Open WinSCP-encrypted folder…
+Verschlüsselte Ansicht verlassen	Leave encrypted view
+SFTP · Verschlüsselte Ansicht	SFTP · Encrypted view
+Öffne zuerst einen SFTP-Serverordner.	Open an SFTP server folder first.
+Die verschlüsselte Ansicht ist bereits aktiv.	The encrypted view is already active.
+Der aktuelle SFTP-Ordner wird mit dem eingegebenen Dateischlüssel geöffnet. Neue Dateien und Ordner werden in dieser Ansicht verschlüsselt.	The current SFTP folder opens with the supplied file key. New files and folders are encrypted in this view.
+Dateischlüssel mit 64 Hexadezimalzeichen	File key with 64 hexadecimal characters
+Entschlüsselte Ansicht öffnen	Open decrypted view
+Die verschlüsselte Ansicht ist nur in einem SFTP-Dateifenster verfügbar.	The encrypted view is available only in an SFTP panel.
+Sitzungs-URLs benötigen die normale SFTP-Ansicht.	Session URLs require the standard SFTP view.
+Der WinSCP-Dateischlüssel benötigt genau 64 Hexadezimalzeichen.	The WinSCP file key requires exactly 64 hexadecimal characters.
+Der WinSCP-Schlüssel oder das verschlüsselte Format ist ungültig.	The WinSCP key or encrypted format is invalid.
+Diese SFTP-Funktion steht in verschlüsselten Serverordnern nicht zur Verfügung.	This SFTP function is unavailable in encrypted server folders.
+Verschlüsselte Serverordner benötigen eine normale SFTP-Sitzung.	Encrypted server folders require a standard SFTP session.
+Verschlüsselte Einträge benötigen reguläre Dateien oder Ordner.	Encrypted entries must be regular files or directories.
+Mehrdeutige Namen im verschlüsselten Serverordner.	Ambiguous names in the encrypted server folder.
+Der Pfad liegt außerhalb des verschlüsselten Serverordners.	The path is outside the encrypted server folder.
+Das Serverlink-Ziel liegt außerhalb des verschlüsselten Serverordners.	The server link points outside the encrypted server folder.
+Der verschlüsselte Serverordner wurde geändert.	The encrypted server folder has changed.
+Die verschlüsselte Teildatei hat sich geändert.	The encrypted partial file has changed.
+Der Papierkorbeintrag wurde inzwischen geändert.	The recycle bin item has changed.
+Der Eintrag fehlt im verschlüsselten Serverordner.	The entry is missing from the encrypted server folder.
+Der Eintrag im verschlüsselten Serverordner wurde geändert.	The entry in the encrypted server folder has changed.
+Das Ziel im verschlüsselten Serverordner wurde geändert.	The target in the encrypted server folder has changed.
+Die entschlüsselte Dateigröße weicht vom Servereintrag ab.	The decrypted file size differs from the server listing.
+Der verschlüsselte Name überschreitet 255 Bytes.	The encrypted name exceeds 255 bytes.
+Die Endung .aesctr.enc ist für verschlüsselte Servereinträge reserviert.	The .aesctr.enc extension is reserved for encrypted server entries.
+Datei oder Ordner verschlüsselt hochladen …	Encrypt and upload file or folder…
+Paket herunterladen und entschlüsseln	Download and decrypt package
+Paket herunterladen und entschlüsseln …	Download and decrypt package…
+Wähle eine lokale Datei oder einen Ordner.	Select a local file or folder.
+Wähle ein verschlüsseltes Paket im Serverfenster.	Select an encrypted package in the server panel.
 Öffne im Gegenfenster den Zielordner auf dem Server.	Open the destination server folder in the opposite panel.
 Passphrase (mindestens zwölf Zeichen)	Passphrase (at least twelve characters)
 Passphrase wiederholen	Repeat passphrase
 Verschlüsseln und hochladen	Encrypt and upload
-Wähle ein verschlüsseltes Dateipaket im Serverfenster.	Select an encrypted package in the server panel.
 Öffne im Gegenfenster den lokalen Zielordner.	Open the local destination in the opposite panel.
 Passphrase	Passphrase
 Herunterladen und entschlüsseln	Download and decrypt
@@ -1839,9 +1877,12 @@ Die Passphrasen stimmen nicht überein.	The passphrases do not match.
 Verwende mindestens zwölf Zeichen und keine Steuerzeichen (maximal 1024 Bytes).	Use at least twelve characters and no control characters (maximum 1024 bytes).
 Gib eine gültige Passphrase ein.	Enter a valid passphrase.
 Datei lokal verschlüsseln	Encrypt file locally
+Ordner lokal verschlüsseln	Encrypt folder locally
+Paket lokal entschlüsseln und prüfen	Decrypt and verify package locally
+Das entschlüsselte Paket muss eine Datei oder genau einen gültigen Ordnerbaum enthalten.	The decrypted package must contain a file or exactly one valid folder tree.
+Der verschlüsselte Ordnerbaum überschreitet die Verzeichnis- oder Eintragsgrenze.	The encrypted folder tree exceeds the directory or entry limit.
 Verschlüsseltes Paket hochladen	Upload encrypted package
 Verschlüsseltes Paket herunterladen	Download encrypted package
-Datei lokal entschlüsseln und prüfen	Decrypt and verify file locally
 Passphrase oder verschlüsseltes Dateipaket ungültig.	Invalid passphrase or encrypted package.
 Verschlüsselt hochgeladen	Uploaded encrypted
 Entschlüsselt gespeichert	Saved decrypted
@@ -1935,3 +1976,14 @@ Zielnamen	Destination names
 Windows-Dateinamen umwandeln	Convert Windows filenames
 Wähle Dateien im FTP-, FTPS-, SFTP- oder SCP-Dateifenster.	Select files in an FTP, FTPS, SFTP, or SCP panel.
 Der SCP-Server berechnet die Prüfsumme mit einem GNU-Prüfprogramm.	The SCP server calculates the checksum with a GNU checksum utility.
+Fortsetzbar · vorhandenes Ziel überschreiben	Resumable · Replace an existing file
+Fortsetzbares Überschreiben benötigt die verschlüsselte SFTP-Ansicht.	Resumable replacement requires the encrypted SFTP view.
+Fortsetzbares Überschreiben benötigt eine vorhandene reguläre Zieldatei.	Resumable replacement requires an existing regular file.
+Die vorhandene Serverdatei stimmt nicht mehr mit dem fortsetzbaren Überschreibauftrag überein.	The existing server file has changed since the resumable replacement started.
+Der Inhalt der vorhandenen Serverdatei wurde geändert.	The contents of the existing server file have changed.
+Verzeichnis-Cache	Directory cache
+Verzeichnislisten (Sekunden)	Directory listings (seconds)
+Pfadauflösungen (Sekunden)	Path lookups (seconds)
+0 schaltet den Cache aus. F2 lädt frisch vom Server.	0 disables caching. F2 reloads from the server.
+Server-Verzeichniscache leeren	Clear server directory cache
+Cache-Laufzeiten müssen zwischen 0 und 3600 Sekunden liegen.	Cache lifetimes must be between 0 and 3600 seconds.

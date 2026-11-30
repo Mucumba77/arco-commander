@@ -1,7 +1,7 @@
 use crate::profile::{self, FtpProfile};
 use crate::winscp::{self, ImportedSite};
 use roxmltree::{Document, Node};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -23,6 +23,66 @@ pub const PUTTY_FIELDS: &[&str] = &[
 ];
 pub const SESSION_LIMIT: usize = 2000;
 
+/// A target profile and its independent jump profiles in connection order.
+pub(super) type RoutedSite = (FtpProfile, Vec<FtpProfile>);
+
+pub(super) fn sites_with_routes<T>(
+    records: Vec<(String, T)>,
+    mut convert: impl FnMut(&str, T) -> io::Result<RoutedSite>,
+) -> Vec<ImportedSite> {
+    let mut names: BTreeSet<_> = records
+        .iter()
+        .map(|(name, _)| name.to_lowercase())
+        .collect();
+    let mut count = records.len();
+    let mut sites = Vec::with_capacity(count);
+    for (target, record) in records {
+        let resolved = convert(&target, record).and_then(|(mut profile, jumps)| {
+            if count + jumps.len() > SESSION_LIMIT {
+                return Err(invalid(
+                    "Der Import mit SSH-Sprungservern überschreitet 2000 Profile.",
+                ));
+            }
+            count += jumps.len();
+            let label: String = target
+                .trim()
+                .chars()
+                .take(80)
+                .map(|ch| {
+                    if matches!(ch, '/' | '\\') || ch.is_control() {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            let label = if matches!(label.as_str(), "" | "." | "..") {
+                "Profil"
+            } else {
+                &label
+            };
+            let folder = format!("SSH-Sprungserver/{label}");
+            let mut previous = None;
+            for (index, mut jump) in jumps.into_iter().enumerate() {
+                let base = format!("{folder}/{}", index + 1);
+                let mut name = base.clone();
+                let mut version = 2;
+                while !names.insert(name.to_lowercase()) {
+                    name = format!("{base} ({version})");
+                    version += 1;
+                }
+                jump.folder = folder.clone();
+                jump.ssh_jump = previous.replace(name.clone());
+                sites.push((name, Ok(jump)));
+            }
+            profile.ssh_jump = previous;
+            Ok(profile)
+        });
+        sites.push((target, resolved));
+    }
+    sites
+}
+
 pub fn registry_sites(
     sessions: Vec<(String, BTreeMap<String, String>)>,
     host_keys: &BTreeMap<String, String>,
@@ -35,7 +95,7 @@ pub fn registry_sites(
             .and_modify(|prior| *prior = None)
             .or_insert(Some(value.as_str()));
     }
-    let mut sites = Vec::new();
+    let mut records = Vec::new();
     for (name, raw_fields) in sessions {
         let name = winscp::unmunge(&name);
         if name.eq_ignore_ascii_case("Default Settings") {
@@ -52,13 +112,16 @@ pub fn registry_sites(
                 (key.to_ascii_lowercase(), value)
             })
             .collect();
-        let profile = if win_scp {
-            winscp::site(&fields, &cache)
-        } else {
-            putty_site(fields, &cache)
-        };
-        sites.push((name, profile));
+        records.push((name, fields));
     }
+    let sites = if win_scp {
+        winscp::routed_sites(records, &cache)
+    } else {
+        records
+            .into_iter()
+            .map(|(name, fields)| (name, putty_site(fields, &cache)))
+            .collect()
+    };
     require_sites(sites)
 }
 

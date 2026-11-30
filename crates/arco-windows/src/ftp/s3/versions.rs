@@ -460,6 +460,7 @@ impl Session {
         cancel: &AtomicBool,
         mut progress: impl FnMut(DownloadProgress),
     ) -> io::Result<String> {
+        let _navigation = self.navigation_mutation();
         use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
         if self.security() != Security::S3 || version.latest || !valid_id(&version.id) {
@@ -549,6 +550,7 @@ impl Session {
         mfa: Option<&S3Mfa>,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         if mfa.is_some() {
             S3Mfa::require_https(directory)?;
         }

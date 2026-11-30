@@ -290,16 +290,32 @@ impl Session {
         let mut request = self.http(&temporary, "PUT")?;
         request.header("If-None-Match", "*")?.upload(source);
         self.webdav_conditions(&mut request, &[(&temporary, None)], cancel)?;
-        request
-            .execute(None, cancel, || Ok(()))?
-            .expect(&[200, 201, 204])?;
-        let result = verify()
-            .and_then(|()| self.webdav_move(&temporary, &destination, None, expected, cancel));
+        let result = match request.execute(None, cancel, || Ok(())) {
+            Ok(response) => {
+                response.expect(&[200, 201, 204])?;
+                verify().and_then(|()| {
+                    self.webdav_move(&temporary, &destination, None, expected, cancel)
+                })
+            }
+            Err(error) => Err(error),
+        };
         if result.is_err() {
             let cleanup = AtomicBool::new(false);
-            if let Err(error) = self.webdav_remove(&temporary, false, &cleanup)
-                && error.kind() != io::ErrorKind::NotFound
-            {
+            // The server may still be closing its PUT stream after we disconnect.
+            let mut removal = self.webdav_remove(&temporary, false, &cleanup);
+            for delay in [100, 300] {
+                if !removal.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::Other | io::ErrorKind::PermissionDenied
+                    )
+                }) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                removal = self.webdav_remove(&temporary, false, &cleanup);
+            }
+            if removal.is_err_and(|error| error.kind() != io::ErrorKind::NotFound) {
                 return Err(io::Error::other(format!(
                     "WebDAV-Veröffentlichung fehlgeschlagen. Prüfe die temporäre Datei {token}."
                 )));
@@ -449,6 +465,11 @@ mod tests {
                     .format,
                 ListFormat::WebDav
             );
+            crate::ftp::rate::tests::check_live_upload(
+                &trusted,
+                &trusted.initial_directory(),
+                128 * 1024,
+            );
         }
         assert_eq!(session.parent_directory(&root).unwrap(), root);
         assert!(
@@ -470,6 +491,7 @@ mod tests {
             .relative_directory(&root, Path::new("Büro & Team"))
             .unwrap();
         crate::ftp::rate::tests::check_live_download(&session, &parent);
+        crate::ftp::rate::tests::check_live_upload(&session, &parent, 128 * 1024);
         let local = tempfile::tempdir().unwrap();
         let source = local.path().join("source");
         let output = local.path().join("download");

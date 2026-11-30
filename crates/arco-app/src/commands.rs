@@ -221,6 +221,7 @@ pub enum Pending {
     RemoteChecksums(FtpLocation, Vec<ftp::Entry>),
     EncryptedUpload(PathBuf, FtpLocation),
     EncryptedDownload(FtpLocation, ftp::Entry, PathBuf),
+    WinScpEncryption(FtpLocation),
     FtpPanelContext,
     FtpEditChoose(Vec<PathBuf>),
     FtpEditAction(PathBuf),
@@ -486,6 +487,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("Ordner-Tab mit Verzeichniswechsel sperren", "tab-lock-base"),
     ("Zum Stammordner des gesperrten Tabs", "tab-base"),
     ("FTP-Verzeichnis anzeigen", "ftp-list"),
+    ("Server-Verzeichniscache leeren", "ftp-clear-cache"),
     ("FTP-Ordner wechseln", "ftp-directory"),
     ("Navigation koppeln oder lösen", "linked-navigation"),
     ("Server-Papierkorb öffnen", "ftp-trash"),
@@ -497,8 +499,19 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("FTP-Verbindungsdetails", "ftp-details"),
     ("FTP-Rohliste", "ftp-raw-list"),
     ("FTP hochladen", "ftp-upload"),
-    ("Datei verschlüsselt hochladen", "encrypted-upload"),
-    ("Datei entschlüsselt herunterladen", "encrypted-download"),
+    (
+        "Datei oder Ordner verschlüsselt hochladen",
+        "encrypted-upload",
+    ),
+    (
+        "Paket herunterladen und entschlüsseln",
+        "encrypted-download",
+    ),
+    (
+        "WinSCP-verschlüsselten Ordner öffnen",
+        "winscp-encrypted-open",
+    ),
+    ("Verschlüsselte Ansicht verlassen", "winscp-encrypted-leave"),
     ("FTP mit lokalem Ordner abgleichen", "ftp-sync"),
     ("FTP-Ordner als FXP-Quelle merken", "ftp-fxp-source"),
     ("FTP direkt zwischen Servern übertragen", "ftp-fxp"),
@@ -1015,6 +1028,7 @@ impl App {
                     | "wdx-columns"
                     | "wfx-inspect"
                     | "ftp-list"
+                    | "ftp-clear-cache"
                     | "ftp-directory"
                     | "ftp-download"
                     | "ftp-download-list"
@@ -1025,6 +1039,8 @@ impl App {
                     | "ftp-upload"
                     | "encrypted-upload"
                     | "encrypted-download"
+                    | "winscp-encrypted-open"
+                    | "winscp-encrypted-leave"
                     | "linked-navigation"
                     | "ftp-sync"
                     | "ftp-close"
@@ -1354,6 +1370,21 @@ impl App {
             "ftp-connect" | "ftp-list" | "ftp-directory" | "ftp-download" | "ftp-download-list" | "ftp-command" | "ftp-details" | "ftp-raw-list" | "ftp-upload" | "ftp-sync" | "ftp-close"
                 | "ftp-fxp-source" | "ftp-fxp" | "ftp-fxp-clear" => self.ftp_action(command),
             "ftp-profiles" => self.open_ftp_profiles(None),
+            "ftp-clear-cache" => {
+                if let Some(side) = [self.active, 1 - self.active].into_iter()
+                    .find(|side| self.panels[*side].current().ftp.is_some())
+                {
+                    if let Some(ftp) = &self.panels[side].current().ftp {
+                        ftp.location.session.clear_directory_cache();
+                    }
+                    self.refresh(side);
+                } else if let Some((session, directory)) = self.ftp_endpoint() {
+                    session.clear_directory_cache();
+                    self.load_ftp(session, directory);
+                } else {
+                    self.status("Öffne zuerst ein verbundenes Server-Dateifenster.");
+                }
+            }
             "ssh-templates" => self.open_network_command_templates(),
             "ftp-trash" => {
                 let result = self.open_remote_recycle_bin();
@@ -1371,6 +1402,14 @@ impl App {
             },
             "encrypted-download" => {
                 let result = self.encrypted_download_dialog();
+                self.report(result);
+            },
+            "winscp-encrypted-open" => {
+                let result = self.winscp_encryption_dialog();
+                self.report(result);
+            },
+            "winscp-encrypted-leave" => {
+                let result = self.leave_winscp_encryption();
                 self.report(result);
             },
             "session-url" => self.open_session_url(),
@@ -2972,6 +3011,7 @@ impl App {
             Pending::FtpUpload((session, directory), source) => {
                 let sftp = session.is_sftp();
                 let s3 = session.security() == ftp::Security::S3;
+                let encrypted = session.is_winscp_encrypted();
                 let protocol = session.security().label();
                 let plain_ftp = session.security().is_ftp();
                 let in_panel = self.panels.iter().any(|panel| {
@@ -3020,7 +3060,7 @@ impl App {
                 };
                 let work = move |job: crate::app::JobContext| {
                     job.phase("Datei hochladen …");
-                    if (sftp || s3) && option == 2 {
+                    if (sftp || s3) && option == 2 || encrypted && option == 3 {
                         let progress = job.ftp_progress(
                             display_path(&source),
                             None,
@@ -3029,6 +3069,14 @@ impl App {
                         );
                         if s3 {
                             session.upload_s3_resuming(
+                                &directory,
+                                &source,
+                                &name,
+                                &job.cancel,
+                                progress,
+                            )?;
+                        } else if encrypted && option == 3 {
+                            session.upload_sftp_resuming_overwrite(
                                 &directory,
                                 &source,
                                 &name,
@@ -3102,6 +3150,7 @@ impl App {
             Pending::EncryptedDownload(remote, entry, folder) => {
                 self.start_encrypted_download(remote, entry, folder, value)?;
             }
+            Pending::WinScpEncryption(location) => self.open_winscp_encryption(location, value)?,
             Pending::FtpPanelEdit(location, edit) => {
                 self.execute_ftp_edit(location, edit, value)?
             }
@@ -4561,14 +4610,17 @@ impl App {
                     crate::locale::tr("Binär · Überschreiben erlauben"),
                 ];
                 let resume_options = [options[0], options[1], crate::locale::tr("Fortsetzbar · Ziel muss neu sein")];
+                let encrypted_options = [resume_options[0], resume_options[1], resume_options[2],
+                    crate::locale::tr("Fortsetzbar · vorhandenes Ziel überschreiben")];
                 let s3 = session.security() == ftp::Security::S3;
+                let encrypted = session.is_winscp_encrypted();
                 let protocol = session.security().label();
                 let detail = if plain_ftp { "Die Datei wird direkt an den Server übertragen. Nach einem Abbruch kann dort eine Teildatei liegen." } else if s3 { "Fortsetzbare Multipart-Uploads behalten bestätigte Teile nach einem Abbruch." } else { "Wähle die Regel für vorhandene Dateien." };
                 let description = format!("{}\n{}", display_path(&source), crate::locale::tr(detail));
                 self.dialog("input", Pending::FtpUpload((session, directory), source), Dialog {
                     title: &format!("{protocol} hochladen"), placeholder: "Entfernter Dateiname (leer übernimmt den Namen nach Vorgabe)",
                     description: &description,
-                    options: if sftp || s3 { &resume_options } else if plain_ftp { &options } else { &options[..2] }, ..Default::default()
+                    options: if encrypted { &encrypted_options } else if sftp || s3 { &resume_options } else if plain_ftp { &options } else { &options[..2] }, ..Default::default()
                 });
             }
             "ftp-close" if self.job.is_none() => self.disconnect_ftp(),

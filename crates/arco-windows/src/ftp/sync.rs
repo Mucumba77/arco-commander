@@ -74,6 +74,7 @@ impl Session {
         timestamp: &str,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         if expected.directory != Some(false)
             || timestamp.len() != 14
             || !timestamp.bytes().all(|byte| byte.is_ascii_digit())
@@ -156,6 +157,11 @@ impl Session {
 
     pub fn parent_directory(&self, directory: &Url) -> io::Result<Url> {
         self.validate(directory)?;
+        if let Some(view) = &self.winscp_crypto
+            && directory.path().trim_end_matches('/') == view.root().path().trim_end_matches('/')
+        {
+            return Ok(view.root().clone());
+        }
         if self.security() == Security::WebDav && directory == &self.connection.url {
             return Ok(directory.clone());
         }
@@ -442,7 +448,11 @@ impl Session {
         name: &str,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         self.check_write_name(name)?;
+        if let Some(view) = &self.winscp_crypto {
+            return view.create(self, parent, name, cancel);
+        }
         expect_entry(&self.list_sync(parent, cancel)?, name, None)?;
         let url = self.file(parent, name)?;
         match self.security() {
@@ -470,7 +480,11 @@ impl Session {
         name: &str,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         self.check_write_name(name)?;
+        if let Some(view) = &self.winscp_crypto {
+            return view.rename(self, parent, before, name, cancel);
+        }
         if before.name == name {
             return Ok(());
         }
@@ -508,7 +522,11 @@ impl Session {
         before: &Entry,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
         self.check_write_name(&before.name)?;
+        if let Some(view) = &self.winscp_crypto {
+            return view.delete(self, parent, before, cancel);
+        }
         let listing = self.list_sync(parent, cancel)?;
         let verb = if before.directory == Some(true) {
             let current = find_entry(&listing, &before.name)?;
@@ -568,6 +586,11 @@ impl Session {
         entry: &Entry,
         cancel: &AtomicBool,
     ) -> io::Result<UnixMetadata> {
+        if let Some(view) = &self.winscp_crypto {
+            return view.with_entry(self, parent, entry, cancel, |raw, wire, entry| {
+                raw.unix_metadata(wire, entry, cancel)
+            });
+        }
         let target = self.file(parent, &entry.name)?;
         match self.security() {
             Security::Sftp => self.sftp_unix_metadata(&target, cancel),
@@ -586,6 +609,12 @@ impl Session {
         edit: UnixMetadata,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.with_entry(self, parent, before, cancel, |raw, wire, entry| {
+                raw.set_unix_metadata(wire, entry, edit, cancel)
+            });
+        }
         edit.validate(self.security())?;
         if before.directory.is_none() {
             return Err(io::Error::new(
@@ -619,6 +648,20 @@ impl Session {
     }
 
     pub fn upload_sync(
+        &self,
+        parent: &Url,
+        upload: SyncUpload<'_>,
+        verify_source: impl FnOnce() -> io::Result<()>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Entry> {
+        let _navigation = self.navigation_mutation();
+        if let Some(view) = &self.winscp_crypto {
+            return view.upload(self, parent, upload, verify_source, cancel);
+        }
+        self.upload_sync_inner(parent, upload, verify_source, cancel)
+    }
+
+    pub(super) fn upload_sync_inner(
         &self,
         parent: &Url,
         upload: SyncUpload<'_>,
@@ -868,7 +911,7 @@ impl Session {
         }
     }
 
-    fn rename_in_directory(
+    pub(super) fn rename_in_directory(
         &self,
         parent: &Url,
         from: &str,
@@ -1107,7 +1150,7 @@ fn check_quote_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn find_entry<'a>(listing: &'a Listing, name: &str) -> io::Result<Option<&'a Entry>> {
+pub(super) fn find_entry<'a>(listing: &'a Listing, name: &str) -> io::Result<Option<&'a Entry>> {
     let name = name.to_lowercase();
     let mut matches = listing
         .entries

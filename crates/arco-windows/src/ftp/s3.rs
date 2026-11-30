@@ -644,6 +644,8 @@ mod tests {
             .relative_directory(&bucket, Path::new("Büro #1"))
             .unwrap();
         crate::ftp::rate::tests::check_live_download(&session, &folder);
+        crate::ftp::rate::tests::check_live_upload(&session, &folder, 128 * 1024);
+        crate::ftp::rate::tests::check_live_upload(&session, &folder, PART as usize + 57);
         let local = tempfile::tempdir().unwrap();
         let input = local.path().join("input");
         let output = local.path().join("output");

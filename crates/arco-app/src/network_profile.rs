@@ -42,6 +42,7 @@ pub(crate) fn connection_settings(profile: &FtpProfile) -> io::Result<Connection
     let connection = Connection::new(&profile.address, &profile.user, mode)?
         .with_remote_recycle_bin(profile.recycle_remote)?
         .with_recycled_overwrites(profile.recycle_overwrites)?
+        .with_directory_cache(profile.directory_cache)?
         .with_proxy(&profile.proxy)?
         .with_telnet_proxy_command(&profile.telnet_proxy_command)?
         .with_local_proxy_command(&profile.local_proxy_command)?

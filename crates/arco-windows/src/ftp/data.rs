@@ -1,4 +1,6 @@
-use super::{DownloadProgress, Session, TransferMode, Url, check_cancel, run, run_observed};
+use super::{
+    DownloadPhase, DownloadProgress, Session, TransferMode, Url, check_cancel, run, run_observed,
+};
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,6 +24,9 @@ impl Session {
         if self.is_sftp() {
             if mode == TransferMode::Text {
                 return Err(super::sftp::binary_only());
+            }
+            if let Some(view) = &self.winscp_crypto {
+                return view.receive(self, url, output, limit, cancel, report);
             }
             if self
                 .receive_parallel_sftp(url, output, limit, cancel, |update| report(Some(update)))?
@@ -80,33 +85,46 @@ impl Session {
         }
         if mode == TransferMode::Text {
             if !self.uses_native_ftp() {
-                // curl switches stdout to text mode on Windows for TYPE A.
-                // Use its binary file output to avoid an extra CR before LF.
+                // Ask the server for NVT-ASCII while keeping curl's stdout binary.
+                // This lets the pipe reader apply live rate changes on Windows.
                 let text = NamedTempFile::new()?;
-                let path = text
-                    .path()
-                    .to_str()
-                    .ok_or_else(|| io::Error::other("curl benötigt einen Unicode-Dateipfad."))?;
                 run_observed(
                     self.transfer_command(url)?,
-                    &["--use-ascii", "--ignore-content-length", "--output", path],
-                    None,
+                    &["--quote", "+TYPE A", "--ignore-content-length"],
+                    Some(text.reopen()?),
                     cancel,
-                    &mut observe,
+                    || {
+                        let received = text.as_file().metadata()?.len();
+                        if limit.is_some_and(|limit| received > limit.saturating_mul(2)) {
+                            return Err(io::Error::other(
+                                "Der FTP-Download überschreitet das Größenlimit.",
+                            ));
+                        }
+                        report(Some(DownloadProgress {
+                            received,
+                            total: None,
+                            phase: DownloadPhase::Receiving,
+                        }))
+                    },
                 )?;
                 let mut incoming = text.reopen()?;
                 let mut output = output;
                 let mut buffer = [0; 64 * 1024];
+                let mut converted = Vec::new();
+                let mut previous_cr = false;
                 loop {
                     check_cancel(cancel)?;
                     let count = incoming.read(&mut buffer)?;
                     if count == 0 {
                         break;
                     }
-                    output.write_all(&buffer[..count])?;
-                    observe()?;
+                    decode_nvt(&buffer[..count], &mut previous_cr, &mut converted);
+                    output.write_all(&converted)?;
                 }
-                return observe();
+                if previous_cr {
+                    output.write_all(b"\r")?;
+                }
+                return Ok(());
             }
             arguments.extend(["--use-ascii", "--ignore-content-length"]);
         }

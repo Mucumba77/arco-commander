@@ -11,12 +11,17 @@ use std::sync::atomic::AtomicBool;
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+mod live_upload;
+
 pub(super) struct HttpRequest<'a> {
     session: &'a Session,
     logical_url: Url,
     url: Url,
     verb: &'static str,
     config: Zeroizing<String>,
+    headers: Vec<Zeroizing<String>>,
+    credentials: Option<(Zeroizing<String>, Zeroizing<String>)>,
     upload: Option<PathBuf>,
     timeout: bool,
 }
@@ -85,6 +90,8 @@ impl Session {
             url: wire,
             verb,
             config: Zeroizing::default(),
+            headers: Vec::new(),
+            credentials: None,
             upload: None,
             timeout: false,
         };
@@ -230,11 +237,14 @@ impl HttpRequest<'_> {
     }
 
     pub(super) fn credentials(&mut self, user: &str, password: &str) {
-        append_credentials(&mut self.config, user, password);
+        self.credentials = Some((
+            Zeroizing::new(user.to_owned()),
+            Zeroizing::new(password.to_owned()),
+        ));
     }
 
     pub fn header(&mut self, key: &str, value: &str) -> io::Result<&mut Self> {
-        append_header(&mut self.config, key, value)?;
+        self.headers.push(header_line(key, value)?);
         Ok(self)
     }
 
@@ -350,12 +360,30 @@ impl HttpRequest<'_> {
         mut observe: impl FnMut(&NamedTempFile) -> io::Result<()>,
     ) -> io::Result<Response> {
         use std::fmt::Write as _;
-        let (mut command, mut config) = self.session.http_command(&self.url, self.verb)?;
         if self.session.security() == Security::S3 {
             self.session.sign_s3_request(self, cancel)?;
-            if let Some(limit) = limit {
-                command.args(["--max-filesize", &limit.max(1).to_string()]);
-            }
+        }
+        let rate = matches!(self.verb, "GET" | "PUT").then(|| self.session.transfer_rate());
+        let headers = NamedTempFile::new()?;
+        #[cfg(windows)]
+        if let Some(source) = &self.upload
+            && rate.as_ref().is_some_and(super::rate::Rate::adjustable)
+        {
+            let body = live_upload::execute(
+                self,
+                source,
+                &headers,
+                rate.expect("adjustable rate"),
+                cancel,
+                &mut observe,
+            )?;
+            return self.read_response(&headers, body);
+        }
+        let (mut command, mut config) = self.session.http_command(&self.url, self.verb)?;
+        if self.session.security() == Security::S3
+            && let Some(limit) = limit
+        {
+            command.args(["--max-filesize", &limit.max(1).to_string()]);
         }
         if let Some(upload) = &self.upload {
             command.arg("--upload-file").arg(upload);
@@ -363,9 +391,15 @@ impl HttpRequest<'_> {
         if self.timeout {
             command.args(["--max-time", "75"]);
         }
-        let headers = NamedTempFile::new()?;
         command.arg("--dump-header").arg(headers.path());
         config.push_str(&self.config);
+        if let Some((user, secret)) = &self.credentials {
+            append_credentials(&mut config, user, secret);
+        }
+        for header in &self.headers {
+            let quoted = Zeroizing::new(config_value(header));
+            writeln!(config, "header = {}", quoted.as_str()).expect("format curl header");
+        }
         writeln!(config, "url = {}", config_value(self.url.as_str())).expect("format HTTP URL");
         let body = run_observed(
             Request {
@@ -373,7 +407,7 @@ impl HttpRequest<'_> {
                 config: Zeroizing::new(config.as_bytes().to_vec()),
                 encoding: encoding_rs::UTF_8,
                 native_ftp: None,
-                rate: matches!(self.verb, "GET" | "PUT").then(|| self.session.transfer_rate()),
+                rate,
                 protocol: "HTTP",
             },
             &[],
@@ -386,6 +420,10 @@ impl HttpRequest<'_> {
                 observe(&headers)
             },
         )?;
+        self.read_response(&headers, body)
+    }
+
+    fn read_response(&self, headers: &NamedTempFile, body: Vec<u8>) -> io::Result<Response> {
         let data = read_limited(headers.reopen()?, 256 * 1024)?;
         let text = String::from_utf8_lossy(&data);
         let mut response = Response {
@@ -433,6 +471,13 @@ fn append_credentials(config: &mut String, user: &str, password: &str) {
 
 fn append_header(config: &mut String, key: &str, value: &str) -> io::Result<()> {
     use std::fmt::Write as _;
+    let header = header_line(key, value)?;
+    let quoted = Zeroizing::new(config_value(&header));
+    writeln!(config, "header = {}", quoted.as_str()).expect("format curl header");
+    Ok(())
+}
+
+fn header_line(key: &str, value: &str) -> io::Result<Zeroizing<String>> {
     if key.is_empty()
         || !key
             .bytes()
@@ -443,10 +488,7 @@ fn append_header(config: &mut String, key: &str, value: &str) -> io::Result<()> 
     if value.chars().any(char::is_control) {
         return Err(invalid_input("Ungültiger HTTP-Headerwert."));
     }
-    let header = Zeroizing::new(format!("{key}: {value}"));
-    let quoted = Zeroizing::new(config_value(&header));
-    writeln!(config, "header = {}", quoted.as_str()).expect("format curl header");
-    Ok(())
+    Ok(Zeroizing::new(format!("{key}: {value}")))
 }
 
 fn last_http_status(headers: &NamedTempFile) -> io::Result<Option<u16>> {
