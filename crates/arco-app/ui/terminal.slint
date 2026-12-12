@@ -14,6 +14,12 @@ export component TerminalWindow inherits Window {
     property <length> cell: max(1px, measure.preferred-width / 10);
     out property <int> columns: clamp(floor(buffer.width / root.cell), 20, 400);
     out property <int> rows: clamp(floor(buffer.height / 20px), 4, 160);
+    // Sample after layout so the size label cannot feed back into grid sizing.
+    property <string> grid-size;
+    function update-size() { root.grid-size = root.columns + " × " + root.rows; }
+    init => { root.update-size(); }
+    changed columns => { root.update-size(); }
+    changed rows => { root.update-size(); }
     title: root.shell + " · " + root.cwd + " — Arco Commander";
     preferred-width: 930px;
     preferred-height: 610px;
@@ -70,7 +76,7 @@ export component TerminalWindow inherits Window {
         HorizontalLayout {
             padding: 9px; spacing: 12px;
             Text { text: root.status; color: Colors.text; overflow: elide; horizontal-stretch: 1; }
-            Text { text: @tr("F6 Leiste  ·  Strg+Umschalt+C / V") + "  ·  " + root.columns + " × " + root.rows; color: Colors.muted; }
+            Text { text: @tr("F6 Leiste  ·  Strg+Umschalt+C / V") + "  ·  " + root.grid-size; color: Colors.muted; }
         }
     }
 }
