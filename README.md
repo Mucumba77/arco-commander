@@ -9,15 +9,25 @@ Arco Commander ist ein Zwei-Fenster-Dateimanager für Windows, geschrieben in Ru
 
 ## Download
 
-[**Arco Commander 1.9.0 für Windows x64 herunterladen**](https://github.com/Mucumba77/arco-commander/releases/download/v1.9.0/arco-commander-v1.9.0-windows-x64.zip)
+[**Arco Commander 2.0.0 für Windows x64 herunterladen**](https://github.com/Mucumba77/arco-commander/releases/download/v2.0.0/arco-commander-v2.0.0-windows-x64.zip)
 
-Das portable ZIP ist für Windows 10 22H2 und Windows 11 vorgesehen. Entpacke es vollständig und starte `arco-commander.exe`. Das Paket enthält beide Plugin-Hosts, das ZIP-SFX-Modul, den 7-Zip-Konsolenadapter, `arco-net.exe`, die .NET-/COM-Bibliothek, die Kurzanleitung und Drittanbieterhinweise. Es ist unsigniert. [Release-Hinweise und SHA-256-Prüfsumme](https://github.com/Mucumba77/arco-commander/releases/tag/v1.9.0)
+Das portable ZIP ist für Windows 10 22H2 und Windows 11 vorgesehen. Entpacke es vollständig und starte `arco-commander.exe`. Das Paket enthält beide Plugin-Hosts, das ZIP-SFX-Modul, den 7-Zip-Konsolenadapter, `arco-net.exe`, die .NET-/COM-Bibliothek, die Kurzanleitung und Drittanbieterhinweise. Es ist unsigniert. [Release-Hinweise und SHA-256-Prüfsumme](https://github.com/Mucumba77/arco-commander/releases/tag/v2.0.0)
 
 Für ein Update entpacke die neue Version in einen eigenen Ordner. Arco verwendet das bisherige Standardprofil weiter. Bei Verwendung von `--portable` übernimm zusätzlich die Profildatei `arco-commander.json` aus dem bisherigen Programmordner.
 
 Voraussetzung ist die aktuelle **Microsoft Visual C++ v14-Laufzeit (x64)**; für den 32-Bit-Plugin-Host zusätzlich **x86**. Beide Pakete gibt es bei den [offiziellen Microsoft-Downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/). Wenn Windows eine fehlende `VCRUNTIME140.dll` oder `VCRUNTIME140_1.dll` meldet, installiere das passende Paket.
 
 ![Arco Commander mit Arbeitsstand und Archiv nebeneinander](docs/screenshots/hauptfenster.jpg)
+
+## Neu in Version 2.0.0
+
+Über **Strg+K** findest du unter anderem den Auftragsverlauf, Farbmarkierungen, intelligente Ordner, Speicherbelegung und Git-Status. Die Vorschau und Datenprüfung wählst du im lokalen Kopier- oder Verschiebedialog mit **F5** oder **F6**.
+
+- **Übertragung rückgängig machen** erfasst mit aktivierter Datenprüfung auch neu angelegte Ordnerbäume. Veränderungen am Ziel verhindern die Rücknahme.
+- **Strg+K → Terminal öffnen** startet eine interaktive PowerShell im lokalen Ordner. Auch CMD ist integriert.
+- **F3** öffnet mehrere markierte lokale Dateien als Tabs im Lister. Die Syntaxfarben lassen sich über die Sprachschaltfläche umschalten.
+
+[Bedienung, Datenspeicherung und Grenzen von 2.0.0](docs/releases/v2.0.0.md) · [Checkliste für die Fenstertests](docs/UI-PRUEFUNG.md#version-200)
 
 ## Schnellstart
 
@@ -42,7 +52,7 @@ Mit **Eigenes Fenster** öffnest du die Dateivorschau im separaten Lister. Dort 
 
 ![Arco Lister mit der Projektübersicht aus den Beispieldateien](docs/screenshots/lister.jpg)
 
-## Neu in Version 1.9.0
+## Netzwerkfunktionen seit Version 1.9.0
 
 Arco öffnet WinSCP-verschlüsselte SFTP-Ordner direkt im Dateifenster. Unterbrochene Uploads lassen sich auch beim Überschreiben fortsetzen. Netzwerkprofile speichern eigene Cache-Laufzeiten. Ganze Ordnerbäume können als verschlüsselte Pakete übertragen werden. [Netzwerk-Anleitung](docs/SFTP.md) · [Automatisierung](docs/AUTOMATISIERUNG.md) · [Änderungshistorie](CHANGELOG.md)
 

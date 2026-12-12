@@ -1,4 +1,12 @@
+import { PaintLine } from "text-grid.slint";
 export global Colors {
+    in property <[PaintLine]> source-lines;
+    in property <int> source-columns;
+    in property <string> language-name;
+    in property <int> syntax-request;
+    callback cancel-syntax();
+    pure callback number-lines(string) -> string;
+    pure callback page-info(string, string) -> string;
     in property <bool> light;
     in property <bool> custom-selection;
     in property <bool> custom-cursor;
@@ -10,7 +18,11 @@ export global Colors {
     out property <color> panel: light ? #ffffff : #151f30;
     out property <color> surface: light ? #f3f6fb : #1d2a40;
     out property <color> edge: light ? #d9e2ee : #2b3a53;
-    out property <color> accent: light ? #08796c : #62dfc0;
+    in property <int> accent-index;
+    out property <color> accent: accent-index == 1 ? (light ? #195cb0 : #80c4ff)
+        : accent-index == 2 ? (light ? #7548ac : #c0a3ff)
+        : accent-index == 3 ? (light ? #96481a : #ffbb7e)
+        : light ? #08796c : #62dfc0;
     out property <color> accent-ink: light ? #ffffff : #092b26;
     out property <color> hover: light ? #e4edf7 : #283b55;
     out property <color> text: light ? #1b2f3a : #eff6f7;
@@ -40,6 +52,8 @@ export component Button inherits Rectangle {
     property <color> ink: !root.enabled ? Colors.muted.with-alpha(0.5)
         : root.emphasized ? Colors.accent-ink : root.destructive ? Colors.archive : Colors.text;
     callback clicked();
+    in property <bool> draggable;
+    callback dragged(length);
     forward-focus: keys;
     min-width: root.elide-text ? 34px : max(34px, content.min-width);
     min-height: max(root.compact ? 24px : 34px, content.min-height);
@@ -90,7 +104,15 @@ export component Button inherits Rectangle {
     pointer := TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
-        clicked => { keys.focus(); root.activate(); }
+        property <bool> dragged;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { self.dragged = false; }
+            if (root.draggable && event.kind == PointerEventKind.up && event.button == PointerEventButton.left && abs(self.mouse-x - self.pressed-x) >= 56px) {
+                self.dragged = true;
+                root.dragged(self.mouse-x - self.pressed-x);
+            }
+        }
+        clicked => { if (!self.dragged) { keys.focus(); root.activate(); } }
     }
     keys := FocusScope {
         width: 0px; height: 0px;

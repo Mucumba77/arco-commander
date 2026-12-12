@@ -4,7 +4,8 @@ import { DialogHeading, FieldLabel, FormSection, JobTransferFields, JobTransferF
 
 export enum MessageLevel { information, success, warning, error }
 export struct MessageStat { label: string, value: string }
-export struct MessageData { level: MessageLevel, title: string, summary: string, details: string, details-lines: int, wide: bool, copy-text: string, stats: [MessageStat], expanded: bool, confirm: string, destructive: bool, options: [string], options-label: string }
+export struct DiskTile { left:float,top:float,w:float,h:float,label:string,amount:string }
+export struct MessageData { tiles:[DiskTile], level: MessageLevel, title: string, summary: string, details: string, details-lines: int, wide: bool, copy-text: string, stats: [MessageStat], expanded: bool, confirm: string, destructive: bool, options: [string], options-label: string }
 
 export component MessageCard inherits Rectangle {
     in property <MessageData> data;
@@ -39,6 +40,24 @@ export component MessageCard inherits Rectangle {
                         Text { text: stat.label; color: Colors.muted; font-size: 11px; wrap: word-wrap; }
                         Text { text: stat.value; color: root.tone; font-size: 18px; font-weight: 600; }
                     }
+                }
+            }
+            if root.data.tiles.length > 0 : Rectangle {
+                height: root.expanded ? 144px : 185px; clip: true;
+                for tile[i] in root.data.tiles : Rectangle {
+                    x: parent.width * tile.left; y: parent.height * tile.top;
+                    width: max(0px,parent.width * tile.w - 2px); height: max(0px,parent.height * tile.h - 2px);
+                    clip: true; border-radius: 5px;
+                    background: root.choice == i ? Colors.accent : hit.has-hover ? Colors.hover : Math.mod(i,2) == 1 ? Colors.surface : Colors.cursor;
+                    if tile.w * parent.width > 35px && tile.h * parent.height > 22px : Text {
+                        x: 7px; y: 3px; width: parent.width - 14px; height: 18px; font-size: 12px; overflow: elide; text: tile.label;
+                        color: root.choice == i ? Colors.accent-ink : Colors.text;
+                    }
+                    if tile.w * parent.width > 56px && tile.h * parent.height > 43px : Text {
+                        x: 7px; y: 22px; width: parent.width - 14px; font-size: 11px; overflow: elide; text: tile.amount;
+                        color: root.choice == i ? Colors.accent-ink : Colors.muted;
+                    }
+                    hit := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => {root.choice=i;} }
                 }
             }
             if root.data.details != "" : HorizontalLayout { spacing: 8px;

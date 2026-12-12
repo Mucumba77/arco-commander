@@ -1,3 +1,4 @@
+import { GridLine } from "text-grid.slint";
 import { ComboBox, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
 import { Colors, Button, ActionButton, NavButton, CheckBox } from "dialog-theme.slint";
 
@@ -107,6 +108,7 @@ export struct JobMetrics {
     target: string,
     bytes: string,
     speed: string,
+    trend: string,
     elapsed: string,
     remaining: string,
     finish: string,
@@ -342,6 +344,9 @@ export component ReviewCard inherits Rectangle {
 }
 
 export component TransferProgressCard inherits Rectangle {
+    in property <string> rate;
+    callback set-rate(string)->bool;
+    property <bool> invalid-rate;
     in property <OperationKind> kind;
     in property <string> origin;
     in property <string> target;
@@ -399,6 +404,16 @@ export component TransferProgressCard inherits Rectangle {
         }
         ProgressMeter { label: root.kind == OperationKind.utility ? (root.data.bytes == "" ? @tr("Aktuelle Phase") : @tr("Leseposition der aktuellen Quelle")) : root.kind == OperationKind.metadata ? (root.data.items == "" ? @tr("Auswahl erfassen") : @tr("Einträge verarbeiten")) : root.kind == OperationKind.search ? @tr("Suchfortschritt") : root.kind == OperationKind.compare ? (root.data.items != "" ? @tr("Arbeitsschritte") : root.data.bytes != "" ? @tr("Suchbereich geprüft") : @tr("Aktivität")) : @tr("Gesamtfortschritt"); progress: root.progress; paused: root.paused || (root.cancelling && !root.data.recovering); }
         ProgressMetrics { kind: root.kind; data: root.data; }
+        if root.pausable : HorizontalLayout {
+            spacing: 8px; height: 32px;
+            Text { text: root.invalid-rate ? @tr("0 bis 1048576 KiB/s") : root.data.trend; color: root.invalid-rate ? Colors.archive : Colors.accent; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; Tooltip { text: @markdown("Durchsatz der letzten Sekunden"); } }
+            Text { text: @tr("Limit (KiB/s)"); color: Colors.muted; vertical-alignment: center; }
+            rate-input := LineEdit {
+                width: 96px; text: root.rate; accessible-label: @tr("Limit in KiB/s, 0 für unbegrenzt");
+                accepted => {root.invalid-rate = !root.set-rate(self.text);}
+            }
+            Button { text: @tr("Setzen"); clicked => { root.invalid-rate = !root.set-rate(rate-input.text); } }
+        }
         if !root.counted && root.kind != OperationKind.search : HorizontalLayout {
             spacing: 8px;
             Text { text: root.data.items; color: Colors.accent; font-size: 12px; horizontal-stretch: 1; }
@@ -458,6 +473,8 @@ export component FileOperationCard inherits Rectangle {
     in property <[string]> filters;
     in property <string> confirm-label;
     in-out property <int> filter-index;
+    in-out property <bool> verify-copy;
+    in-out property <bool> preview-copy;
     out property <length> content-height: heading.preferred-height + fields.preferred-height + footer.preferred-height
         + layout.padding * 2 + layout.spacing * 3 + divider.height;
     property <bool> selection-open: true;
@@ -551,7 +568,11 @@ export component FileOperationCard inherits Rectangle {
                     current-index: 0;
                     accessible-label: root.choices-label != "" ? root.choices-label : root.pack ? @tr("Archivformat") : @tr("Bei Namenskonflikten");
                 }
-                if !root.pack && !root.extract && (!root.multiple || root.filters.length > 0) : HorizontalLayout {
+                if !root.pack && !root.extract : HorizontalLayout {
+                    VerticalLayout {
+                        CheckBox { text: @tr("Vor dem Start Ziele und Speicherplatz prüfen"); checked <=> root.preview-copy; }
+                        CheckBox { text: @tr("Daten prüfen und neue Dateien und Ordner für Rückgängig vormerken"); checked <=> root.verify-copy; }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                     ActionButton {
                         icon: @image-url("icons/settings.svg");
@@ -594,7 +615,7 @@ export component FileOperationCard inherits Rectangle {
             spacing: 8px;
             Rectangle { horizontal-stretch: 1; }
             Button { text: @tr("Abbrechen"); clicked => { root.dismiss(); } }
-            start-button := Button { text: root.confirm-label; primary: true; enabled: root.can-submit; clicked => { root.submit(); } }
+            start-button := Button { text: root.preview-copy && !root.pack && !root.extract ? @tr("Vorschau") : root.confirm-label; primary: true; enabled: root.can-submit; clicked => { root.submit(); } }
         }
     }
 
@@ -616,6 +637,14 @@ export component ReaderPane inherits FocusScope {
     in property <string> body;
     property <bool> tools-open;
     property <bool> wrap-text: true;
+    in-out property <bool> show-lines;
+    in-out property <bool> syntax-enabled: true;
+    in-out property <string> query;
+    property <bool> code: root.syntax-enabled && !root.hex && Colors.source-lines.length > 0;
+    property <length> cell: measure.preferred-width / 10;
+    measure := Text { visible: false; font-family:"Consolas";font-size:15px;text:"0000000000"; }
+    changed code => { if (root.code && reader.has-focus) { code-keys.focus(); } }
+
     callback navigate(string);
     callback control(int, string, int);
 
@@ -657,6 +686,7 @@ export component ReaderPane inherits FocusScope {
                 }
                 search := LineEdit {
                     horizontal-stretch: 1;
+                    text <=> root.query;
                     placeholder-text: root.hex ? @tr("Hexbytes suchen") : @tr("Text suchen");
                     accessible-label: self.placeholder-text;
                     enabled: !root.busy;
@@ -678,9 +708,8 @@ export component ReaderPane inherits FocusScope {
             }
             Button {
                 text: @tr("Zeilenumbruch");
-                checkable: true;
-                checked: root.wrap-text;
-                enabled: !root.hex;
+                primary: root.wrap-text && !root.code;
+                enabled: !root.hex && !root.code;
                 clicked => { root.wrap-text = !root.wrap-text; }
             }
             position := LineEdit {
@@ -692,14 +721,67 @@ export component ReaderPane inherits FocusScope {
             }
             Button { text: @tr("Springen"); enabled: !root.busy && position.text != ""; clicked => { root.control(1, position.text, 0); } }
         }
+        code-keys := FocusScope {
+            visible: root.code;
+            vertical-stretch: 1;
+            key-pressed(event) => {
+                if event.modifiers.control || event.modifiers.alt { return reject; }
+                if event.text == Key.DownArrow { code-body.viewport-y -= 20px; }
+                else if event.text == Key.UpArrow { code-body.viewport-y += 20px; }
+                else if event.text == Key.PageDown { code-body.viewport-y -= code-body.visible-height; }
+                else if event.text == Key.PageUp { code-body.viewport-y += code-body.visible-height; }
+                else if event.text == Key.Home { code-body.viewport-y = 0px; }
+                else if event.text == Key.End { code-body.viewport-y = -code-body.viewport-height; }
+                else if !event.modifiers.alt && event.text == Key.LeftArrow { source-scroll.viewport-x += 60px; }
+                else if !event.modifiers.alt && event.text == Key.RightArrow { source-scroll.viewport-x -= 60px; }
+                else {return reject;}
+                code-body.viewport-y = clamp(code-body.viewport-y, min(0px,code-body.visible-height - code-body.viewport-height),0px);
+                source-scroll.viewport-x = clamp(source-scroll.viewport-x,min(0px,source-scroll.visible-width - source-scroll.viewport-width),0px);
+                return accept;
+            }
+            Rectangle {
+                background: Colors.light ? #ffffff : #202b38;
+                border-radius: 6px; border-width: 1px; border-color: parent.has-focus ? Colors.accent : Colors.edge;
+                source-scroll := ScrollView {
+                    x: 4px; y: 3px; width: parent.width - 8px; height: parent.height - 6px;
+                    viewport-width: max(self.visible-width,root.cell * Colors.source-columns + (root.show-lines ? 86px : 24px));
+                    viewport-height: self.visible-height;
+                    code-body := ListView {
+                        width: source-scroll.viewport-width; height: source-scroll.visible-height;
+                        for line[i] in Colors.source-lines : Rectangle {
+                            height: 20px;
+                            if root.show-lines : Text {
+                                width: 52px; text: i + 1; color: Colors.muted; horizontal-alignment:right; vertical-alignment:center;
+                                font-family: "Consolas"; font-size: 13px;
+                            }
+                            GridLine { x: root.show-lines ? 62px : 4px; width: parent.width - self.x; height: 20px; data: line; cell-width: root.cell; }
+                            TouchArea { clicked => { code-keys.focus(); } }
+                        }
+                    }
+                }
+            }
+        }
         reader := TextEdit {
+            visible: !root.code;
             vertical-stretch: 1;
             read-only: true;
             font-family: "Consolas";
             font-size: 14px;
             wrap: !root.hex && root.wrap-text ? word-wrap : no-wrap;
             accessible-label: @tr("Dateiinhalt");
-            text: root.body;
+            text: root.show-lines && !root.hex ? Colors.number-lines(root.body) : root.body;
+        }
+        if !root.hex : HorizontalLayout {
+            spacing: 8px;
+            if Colors.language-name != "" : Button {
+                compact: true; text: root.syntax-enabled ? Colors.language-name : @tr("Syntax");
+                accessible-label: @tr("Syntaxhervorhebung umschalten");
+                primary: root.syntax-enabled;
+                clicked => {root.syntax-enabled = !root.syntax-enabled; if root.code { code-keys.focus(); } else { reader.focus(); } }
+            }
+            Button { compact: true; text: @tr("Zeilennummern"); primary: root.show-lines; clicked => {root.show-lines = !root.show-lines;} }
+            Text { text: Colors.page-info(root.body,search.text); overflow: elide; color: Colors.muted; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { text: root.encodings[root.encoding]; color: Colors.accent; vertical-alignment: center; }
         }
     }
     init => { reader.focus(); }

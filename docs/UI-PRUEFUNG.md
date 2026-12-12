@@ -2,6 +2,25 @@
 
 Die Fenstertests übernimmt der Projektinhaber. Diese Liste beschreibt die erwartete Bedienung der überarbeiteten Oberfläche; sie ist kein Protokoll bestandener Fenstertests.
 
+## Version 2.0.0
+
+Ausschließlich mit entbehrlichen Testdateien und separatem Testprofil ausführen. Für jeden Durchgang Maus und Tastatur getrennt testen.
+
+- [ ] Erster Start ohne Profil, Einrichtung abbrechen, über Hilfe neu öffnen. Mit Strg+K neue Befehle suchen. Fenster bei 100, 150 und 200 Prozent Skalierung prüfen.
+- [ ] Drei Tabs öffnen, die mittlere Registerkarte anheften, übrige ziehen und per Tab-Menü sortieren. Nach Neustart Reihenfolge, aktiven Pfad und Sperren prüfen.
+- [ ] Gleiche Bildschirmzeile nach Sortierung zweimal schnell anklicken. Ein anderer Eintrag darf nicht versehentlich geöffnet werden. Bild auf und Bild ab mit allen Zeilenabständen prüfen. Ungültigen Filter eingeben, korrigieren und mit Eingabe übernehmen.
+- [ ] In der Einstellungs-Suche „Akzent“ und „Übertragung“ suchen. Design exportieren und importieren. Ein bestehender Export darf nicht überschrieben werden. Hell- und Dunkelmodus auch im separaten Lister prüfen.
+- [ ] F5 und F6 mit Vorschau und Prüfung. Zwei gleichnamige Dateien aus verschiedenen Unterordnern in einer Suchliste auswählen. Konflikt und freie Namen testen. Eine große Datei drosseln, pausieren und das Limit mit 0 aufheben. Abbruch vor dem Ersetzen prüfen.
+- [ ] Eine neue geprüfte Kopie ändern und Rücknahme versuchen. Der geänderte Inhalt muss erhalten bleiben. Eine unveränderte Kopie separat zurücknehmen. Eine Verschiebung bei wieder belegtem Originalnamen prüfen.
+- [ ] Mit Datenprüfung einen Baum mit leeren Ordnern kopieren und zurücknehmen. Verschieben innerhalb eines Laufwerks und zwischen zwei Laufwerken prüfen. Jeweils eine Datei hinzufügen, entfernen oder bei gleicher Größe ändern. Bei einem Konflikt im letzten Baum muss die ganze Gruppe unangetastet bleiben. Zusammengeführte Ordner dürfen nie komplett entfernt werden.
+- [ ] Terminal mit PowerShell und CMD in einem Ordner mit Leerzeichen öffnen. Verzeichnis wechseln, Verlauf und Tab-Vervollständigung prüfen, Umlaute und AltGr eingeben, Fenstergröße ändern und laufendes Programm mit Strg+C unterbrechen. Einzeiliges Einfügen und Abweisung mehrzeiliger Eingaben prüfen. Sitzung über exit sowie über das Fenster beenden.
+- [ ] Rust, JSON, Text, Bild und Binärdatei zusammen markieren und F3 drücken. Beim Tabwechsel auf Suchbegriff, Abschnitt, Zoom, Hexmodus, Syntaxfarben und Zeilennummern achten. Sehr schnell wechseln, neu laden und während des Ladens schließen. Strg+W, Strg+Tab, Strg+Umschalt+Tab, Strg+Bild auf/ab und Esc testen.
+- [ ] Auftragsverlauf öffnen und einen Eintrag entfernen. Bei einem unterbrochenen Testauftrag Wiederanlauf prüfen. Ohne Freigabe darf kein Auftrag erneut starten. Verlauf abschalten und mit einer neuen Kopie gegenprüfen.
+- [ ] Zwei Instanzen mit demselben Testprofil benutzen. Getrennte Einstellungen ändern, danach dieselbe Einstellung unterschiedlich ändern. Konflikthinweis, Abbrechen und Schließen ohne Speichern testen. Vorherigen Stand wiederherstellen.
+- [ ] Farbmarkierungen und intelligenten Ordner mit verschachtelten Beispieldateien ausprobieren. Git-Status mit Leerzeichen und Unterordnern prüfen. PowerShell mit Get-Location testen. Flächen und Auswahlliste der Speicherbelegung vergleichen. Einen Ordner über die Karte und eine Datei über die Liste öffnen. Lister mit leerer Datei sowie mit mehreren Abschnitten prüfen.
+- [ ] Entwurf eines Netzwerkprofils ändern, Escape drücken und die Bearbeitung fortsetzen. Zwei unabhängige Netzwerkaufträge hinter einem blockierten Auftrag testen. Abhängige Schreibvorgänge müssen geordnet bleiben.
+- [ ] Updateprüfung offline und online testen. Ohne aktivierte Startprüfung darf Arco dafür beim Start keine Anfrage an GitHub senden.
+
 ## Eingebautes SFTP und Serversuche
 
 - In einem SFTP- oder SCP-Profil **Lokales Proxy-Programm verwenden** aktivieren, ein bekanntes Proxy-Programm eintragen und speichern. Beim erneuten Öffnen die Vorlage und **SSH-Zielnamen lokal auflösen** prüfen. Verbindung per Maus und Tastatur öffnen und einen laufenden Verbindungsaufbau abbrechen.

@@ -711,6 +711,11 @@ impl App {
                     crate::locale::tr("Sperre aufheben"),
                     crate::locale::tr("Zum gespeicherten Stammordner"),
                     crate::locale::tr("Tab schließen"),
+                    if self.current().options.pinned {
+                        "Tab lösen"
+                    } else {
+                        "Tab anheften"
+                    },
                 ],
                 ..Dialog::default()
             },
@@ -774,6 +779,17 @@ impl App {
                 self.return_to_tab_base();
             }
             11 => self.request_close_tab(),
+            12 => {
+                let pinned = !self.current().options.pinned;
+                self.current_mut().options.pinned = pinned;
+                let panel = &mut self.panels[side];
+                let tab = panel.tabs.remove(panel.tab);
+                let next = panel.tabs.iter().take_while(|t| t.options.pinned).count();
+                panel.tabs.insert(next, tab);
+                panel.tab = next;
+                self.publish(side);
+                self.save();
+            }
             _ => (),
         }
     }
@@ -838,6 +854,7 @@ impl App {
         tab.shell = source.shell.clone();
         tab.deferred = source.deferred.clone();
         tab.options = source.options.clone();
+        tab.options.pinned = false;
         tab.options.lock = TabLock::Unlocked;
         let panel = &mut self.panels[side];
         panel.tabs.push(tab);
@@ -849,21 +866,42 @@ impl App {
         }
     }
 
+    pub(super) fn drop_tab(&mut self, side: usize, from: usize, to: usize) {
+        let Some(panel) = self.panels.get_mut(side) else {
+            return;
+        };
+        if panel.loading || from >= panel.tabs.len() || to >= panel.tabs.len() || from == to {
+            return;
+        }
+        if panel.tabs[from].options.pinned != panel.tabs[to].options.pinned {
+            self.status("Angeheftete Tabs bleiben vorne.");
+            return;
+        }
+        let entry = panel.tabs.remove(from);
+        panel.tabs.insert(to, entry);
+        if panel.tab == from {
+            panel.tab = to;
+        } else if from < panel.tab && panel.tab <= to {
+            panel.tab -= 1;
+        } else if to <= panel.tab && panel.tab < from {
+            panel.tab += 1;
+        }
+        self.publish(side);
+        self.save();
+    }
+
     fn reorder_tab(&mut self, delta: isize) {
-        let panel = &mut self.panels[self.active];
-        if let Some(next) = panel
-            .tab
-            .checked_add_signed(delta)
-            .filter(|&next| next < panel.tabs.len())
-        {
-            panel.tabs.swap(panel.tab, next);
-            panel.tab = next;
-            self.publish(self.active);
-            self.save();
+        let current = self.panels[self.active].tab;
+        if let Some(next) = current.checked_add_signed(delta) {
+            self.drop_tab(self.active, current, next);
         }
     }
 
     fn move_tab_to_other_side(&mut self) {
+        if self.current().options.pinned {
+            self.status("Bitte den angehefteten Tab zuerst lösen.");
+            return;
+        }
         if self.panels.iter().any(|panel| panel.loading) {
             self.status("Warte, bis beide Dateifenster geladen sind.");
             return;
@@ -891,6 +929,10 @@ impl App {
 
     pub(crate) fn request_close_tab(&mut self) {
         if self.panels[self.active].tabs.len() <= 1 {
+            return;
+        }
+        if self.current().options.pinned {
+            self.status("Bitte den angehefteten Tab zuerst lösen.");
             return;
         }
         if self.current().options.lock == TabLock::Unlocked {

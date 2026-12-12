@@ -22,6 +22,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 regex = "1"
+portable-pty = "0.9"
+vt100 = "0.16"
+unicode-width = "0.2"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 rtf-grimoire = "0.2"
 serde.workspace = true
 serde_json.workspace = true

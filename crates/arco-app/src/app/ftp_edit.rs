@@ -230,7 +230,7 @@ fn checksum(path: &Path, cancel: &AtomicBool) -> io::Result<String> {
     tools::checksum(path, tools::Hash::Blake3, cancel)
 }
 
-fn recovery_directory() -> PathBuf {
+pub(super) fn recovery_directory() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("Arco Commander")

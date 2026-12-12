@@ -1,0 +1,82 @@
+import { Colors, Button } from "dialog-theme.slint";
+import { PaintLine, GridLine } from "text-grid.slint";
+
+export component TerminalWindow inherits Window {
+    in property <string> shell;
+    in property <string> cwd;
+    in property <string> status;
+    in property <bool> ended;
+    in property <[PaintLine]> display;
+    callback send-key(string, bool, bool, bool);
+    callback action(string);
+    callback scroll(int);
+    callback close-terminal();
+    property <length> cell: max(1px, measure.preferred-width / 10);
+    out property <int> columns: clamp(floor(buffer.width / root.cell), 20, 400);
+    out property <int> rows: clamp(floor(buffer.height / 20px), 4, 160);
+    // Sample after layout so the size label cannot feed back into grid sizing.
+    property <string> grid-size;
+    function update-size() { root.grid-size = root.columns + " × " + root.rows; }
+    init => { root.update-size(); }
+    changed columns => { root.update-size(); }
+    changed rows => { root.update-size(); }
+    title: root.shell + " · " + root.cwd + " — Arco Commander";
+    preferred-width: 930px;
+    preferred-height: 610px;
+    min-width: 590px;
+    min-height: 310px;
+    default-font-family: "Segoe UI";
+    default-font-size: 14px;
+    background: Colors.panel;
+    forward-focus: keys;
+    measure := Text { visible: false; text: "0000000000"; font-family: "Consolas"; font-size: 15px; }
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 10px; spacing: 7px;
+            Button { text: root.shell; primary: keys.has-focus; clicked => { keys.focus(); } }
+            Text { text: root.cwd; color: Colors.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+            copy := Button { text: @tr("Ansicht kopieren"); clicked => { root.action("copy"); keys.focus(); } }
+            Button { text: @tr("Einfügen"); enabled: !root.ended; clicked => { root.action("paste"); keys.focus(); } }
+            Button { text: @tr("Strg+C"); enabled: !root.ended; clicked => { root.action("stop"); keys.focus(); } }
+            Button { text: root.ended ? @tr("Schließen") : @tr("Beenden"); destructive: !root.ended; clicked => { root.close-terminal(); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            background: #0d1421;
+            border-width: 1px;
+            border-color: keys.has-focus ? Colors.accent : Colors.edge;
+            buffer := Rectangle {
+                x: 12px; y: 8px; width: parent.width - 24px; height: parent.height - 16px;
+                clip: true;
+                for row[i] in root.display : GridLine {
+                    y: i * 20px; width: parent.width; height: 20px;
+                    data: row; cell-width: root.cell;
+                }
+            }
+            keys := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.F6 { copy.focus(); return accept; }
+                    if event.modifiers.control && event.modifiers.shift {
+                        if event.text == "C" || event.text == "c" { root.action("copy"); return accept; }
+                        if event.text == "V" || event.text == "v" { root.action("paste"); return accept; }
+                    }
+                    if event.modifiers.shift && (event.text == Key.PageUp || event.text == Key.PageDown) {
+                        root.scroll(event.text == Key.PageUp ? root.rows : -root.rows); return accept;
+                    }
+                    if root.ended && event.text == Key.Escape { root.close-terminal(); return accept; }
+                    if !root.ended { root.send-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift); }
+                    return accept;
+                }
+            }
+            TouchArea {
+                clicked => { keys.focus(); }
+                scroll-event(event) => { root.scroll(event.delta-y > 0px ? 3 : -3); return accept; }
+            }
+        }
+        HorizontalLayout {
+            padding: 9px; spacing: 12px;
+            Text { text: root.status; color: Colors.text; overflow: elide; horizontal-stretch: 1; }
+            Text { text: @tr("F6 Leiste  ·  Strg+Umschalt+C / V") + "  ·  " + root.grid-size; color: Colors.muted; }
+        }
+    }
+}

@@ -564,6 +564,9 @@ pub enum ProgressPhase {
     #[default]
     Data,
     Finalizing,
+    NativeMove,
+    Skipped,
+    Linked,
 }
 
 pub struct Progress<'a> {
@@ -618,6 +621,8 @@ pub struct TransferPolicy<'a> {
     pub descriptions: Option<crate::descriptions::ApplyAttributes>,
     pub ignore: Option<&'a crate::ignore::IgnoreList>,
     pub filter: Option<&'a crate::advanced_search::Query>,
+    pub verify: bool,
+    pub created: Option<&'a dyn Fn(&Path, &Path)>,
     pub before_entry: Option<&'a dyn Fn(&Path) -> io::Result<()>>,
 }
 
@@ -630,6 +635,8 @@ impl From<Conflict> for TransferPolicy<'_> {
             descriptions: None,
             ignore: None,
             filter: None,
+            verify: false,
+            created: None,
             before_entry: None,
         }
     }
@@ -644,22 +651,27 @@ pub fn transfer<'a>(
     rename: Option<NativeRename>,
     progress: impl FnMut(Progress<'_>),
 ) -> io::Result<TransferReport> {
-    let destination = transfer_directory(destination)?;
-    let items = sources.iter().map(|source| {
-        let target = source
-            .file_name()
-            .map(|name| destination.join(name))
-            .ok_or_else(|| io::Error::other("cannot transfer a root"));
-        (source.as_path(), target)
-    });
-    Ok(transfer_items(
-        items,
+    transfer_masked(
+        sources,
+        destination,
+        "",
         operation,
         policy.into(),
         cancel,
         rename,
         progress,
-    ))
+    )
+}
+
+fn logical_progress(path: &Path, size: u64, phase: ProgressPhase) -> Progress<'_> {
+    Progress {
+        path,
+        copied: size,
+        total: size,
+        items: None,
+        current: None,
+        phase,
+    }
 }
 
 pub fn transfer_masked(
@@ -672,37 +684,106 @@ pub fn transfer_masked(
     rename: Option<NativeRename>,
     progress: impl FnMut(Progress<'_>),
 ) -> io::Result<TransferReport> {
+    let plan = transfer_plan(sources, destination, mask, policy.conflict, cancel)?;
+    Ok(transfer_items(
+        plan.into_iter()
+            .map(|(source, target)| (source, Ok(target))),
+        operation,
+        policy,
+        cancel,
+        rename,
+        progress,
+    ))
+}
+
+pub fn transfer_plan<'a>(
+    sources: &'a [PathBuf],
+    destination: &Path,
+    mask: &str,
+    conflict: Conflict,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<(&'a Path, PathBuf)>> {
     let destination = transfer_directory(destination)?;
     let mut source_paths = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut plan = Vec::with_capacity(sources.len());
+    let mut parents = BTreeMap::new();
     for source in sources {
         check_cancel(cancel)?;
-        regular_metadata(source)?;
-        let canonical = fs::canonicalize(source)?;
-        if same_or_inside(&destination, &canonical) {
+        let name = source
+            .file_name()
+            .ok_or_else(|| io::Error::other("Kein Dateiname"))?;
+        let parent = source.parent().unwrap();
+        let canonical = match parents.entry(parent) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(fs::canonicalize(if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                })?)
+            }
+        }
+        .join(name);
+        if destination.starts_with(&canonical) || !source_paths.insert(canonical) {
             return Err(io::Error::other(format!(
-                "Zielordner liegt in der Auswahl: {}",
+                "Ziel in der Auswahl oder doppelte Quelle: {}",
                 source.display()
             )));
         }
-        source_paths.insert(canonical);
-        let name = source.file_name().and_then(OsStr::to_str).ok_or_else(|| {
-            io::Error::other("Für die Zielmaske ist ein Unicode-Dateiname erforderlich.")
-        })?;
-        let name = masked_name(name, mask)?;
-        let key = if cfg!(windows) {
-            name.to_lowercase()
+        let target = if mask.is_empty() {
+            destination.join(name)
         } else {
-            name.clone()
+            regular_metadata(source)?;
+            destination.join(masked_name(
+                name.to_str()
+                    .ok_or_else(|| io::Error::other("Zielmaske benötigt Unicode-Dateinamen."))?,
+                mask,
+            )?)
         };
-        if !names.insert(key) {
+        let key = |path: &Path| {
+            if cfg!(windows) {
+                PathBuf::from(path.to_string_lossy().to_lowercase())
+            } else {
+                path.to_owned()
+            }
+        };
+        let mut output = target.clone();
+        if conflict == Conflict::Rename {
+            let mut index = 2;
+            while names.contains(&key(&output))
+                || match fs::symlink_metadata(&output) {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                }
+            {
+                check_cancel(cancel)?;
+                if index > 10000 {
+                    return Err(io::Error::other("Kein freier Zielname gefunden."));
+                }
+                output = numbered_copy_name(&target, index)?;
+                index += 1;
+            }
+        }
+        if !names.insert(key(&output)) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("Die Zielmaske erzeugt den Namen mehrfach: {name}"),
+                format!(
+                    "Mehrere Quellen haben denselben Zielnamen: {}. Bitte unter freiem Namen speichern.",
+                    output.display()
+                ),
             ));
         }
-        plan.push((source.as_path(), destination.join(name)));
+        plan.push((source.as_path(), output));
+    }
+    if source_paths
+        .iter()
+        .any(|p| p.ancestors().skip(1).any(|a| source_paths.contains(a)))
+    {
+        return Err(io::Error::other(
+            "Die Auswahl enthält einen Ordner und seine Untereinträge.",
+        ));
     }
     let protected: BTreeSet<_> = source_paths
         .iter()
@@ -722,15 +803,7 @@ pub fn transfer_masked(
             Err(error) => return Err(error),
         }
     }
-    Ok(transfer_items(
-        plan.into_iter()
-            .map(|(source, target)| (source, Ok(target))),
-        operation,
-        policy,
-        cancel,
-        rename,
-        progress,
-    ))
+    Ok(plan)
 }
 
 fn transfer_directory(destination: &Path) -> io::Result<PathBuf> {
@@ -1013,6 +1086,14 @@ fn transfer_item(
                 ensure_unchanged(source, &meta)?;
                 match rename(source, &target) {
                     Ok(()) => {
+                        if let Some(record) = policy.created {
+                            record(source, target);
+                        }
+                        progress(logical_progress(
+                            source,
+                            if meta.is_file() { meta.len() } else { 0 },
+                            ProgressPhase::NativeMove,
+                        ));
                         if let Some(prepare) = policy.descriptions
                             && let Some(comment) =
                                 crate::descriptions::copy_entry(source, target, prepare)?
@@ -1051,6 +1132,11 @@ fn transfer_item(
             {
                 crate::descriptions::remove_moved(source, &comment, prepare)?;
             }
+        }
+        if published.fresh
+            && let Some(record) = policy.created
+        {
+            record(source, &published.path);
         }
         return Ok((true, 0));
     }
@@ -1151,6 +1237,9 @@ fn transfer_item(
     #[cfg(windows)]
     native.check_audit_privilege()?;
     let mut skipped = false;
+    // Only a completely fresh tree can be recycled as a unit. Track actual
+    // publications, never infer ownership of pre-existing or merged entries.
+    let mut fresh_tree = policy.created.is_some() && ignored == 0;
     let mut skipped_files = BTreeSet::new();
     let mut moved_comments = BTreeMap::new();
     #[cfg(windows)]
@@ -1178,6 +1267,7 @@ fn transfer_item(
         }
         if meta.is_dir() {
             let _created = create_transfer_directory(to)?;
+            fresh_tree &= _created;
             if let Some(prepare) = policy.descriptions
                 && let Some(comment) = crate::descriptions::copy_entry(from, to, prepare)?
                 && operation == Transfer::Move
@@ -1193,6 +1283,7 @@ fn transfer_item(
             if let Some(published) =
                 copy_file_with_state(from, to, *policy, native, cancel, progress)?
             {
+                fresh_tree &= published.fresh && published.path == *to;
                 if let Some(prepare) = policy.descriptions
                     && !published.appended
                     && let Some(comment) =
@@ -1285,6 +1376,26 @@ fn transfer_item(
             {
                 crate::descriptions::remove_moved(from, &comment, prepare)?;
             }
+        }
+    }
+    if fresh_tree
+        && !skipped
+        && let Some(record) = policy.created
+        && (operation == Transfer::Copy || !source.try_exists()?)
+    {
+        // Do not adopt a file added concurrently to a newly-created directory.
+        let expected: BTreeSet<_> = plan.iter().map(|(_, to, _)| to.as_path()).collect();
+        let mut count = 0usize;
+        let clean = WalkDir::new(target)
+            .follow_links(false)
+            .into_iter()
+            .all(|item| {
+                count += 1;
+                !cancel.load(AtomicOrdering::Relaxed)
+                    && item.is_ok_and(|entry| expected.contains(entry.path()))
+            });
+        if clean && count == expected.len() {
+            record(source, target);
         }
     }
     Ok((
@@ -1391,6 +1502,7 @@ fn copy_file<'a>(
 struct PublishedFile {
     path: PathBuf,
     appended: bool,
+    fresh: bool,
 }
 
 fn copy_file_with_state(
@@ -1418,26 +1530,45 @@ fn copy_file_with_state(
                     ConflictDecision::RenameTo(name) => {
                         let target = target.with_file_name(leaf_name(&name)?);
                         copy_file_content(
-                            source, &target, &meta, None, false, native, cancel, progress,
+                            source,
+                            &target,
+                            &meta,
+                            None,
+                            false,
+                            policy.verify,
+                            native,
+                            cancel,
+                            progress,
                         )?;
                         return Ok(Some(PublishedFile {
                             path: target,
                             appended: false,
+                            fresh: true,
                         }));
                     }
                 }
             }
             if conflict == Conflict::Skip {
+                progress(logical_progress(source, meta.len(), ProgressPhase::Skipped));
                 return Ok(None);
             }
             if conflict == Conflict::Rename {
                 let target = unused_copy_name(target, cancel)?;
                 copy_file_content(
-                    source, &target, &meta, None, false, native, cancel, progress,
+                    source,
+                    &target,
+                    &meta,
+                    None,
+                    false,
+                    policy.verify,
+                    native,
+                    cancel,
+                    progress,
                 )?;
                 return Ok(Some(PublishedFile {
                     path: target,
                     appended: false,
+                    fresh: true,
                 }));
             }
             if conflict == Conflict::Fail || is_link(&previous) || !previous.is_file() {
@@ -1449,6 +1580,7 @@ fn copy_file_with_state(
             if (conflict == Conflict::Newer && meta.modified()? <= previous.modified()?)
                 || (conflict == Conflict::Larger && meta.len() <= previous.len())
             {
+                progress(logical_progress(source, meta.len(), ProgressPhase::Skipped));
                 return Ok(None);
             }
             Some(previous)
@@ -1462,6 +1594,7 @@ fn copy_file_with_state(
         &meta,
         previous.as_ref(),
         conflict == Conflict::Append,
+        policy.verify,
         native,
         cancel,
         progress,
@@ -1469,6 +1602,7 @@ fn copy_file_with_state(
     Ok(Some(PublishedFile {
         path: target.to_path_buf(),
         appended: conflict == Conflict::Append,
+        fresh: previous.is_none(),
     }))
 }
 
@@ -1513,6 +1647,7 @@ pub(crate) fn copy_file_checked(
         meta,
         previous,
         false,
+        false,
         &mut native,
         cancel,
         progress,
@@ -1533,6 +1668,7 @@ pub fn append_file_checked(
         meta,
         Some(previous),
         true,
+        false,
         &mut native,
         cancel,
         &mut |_| {},
@@ -1565,6 +1701,7 @@ fn copy_file_content(
     meta: &Metadata,
     previous: Option<&Metadata>,
     append: bool,
+    verify: bool,
     _native: &mut crate::native_copy::State,
     cancel: &AtomicBool,
     progress: &mut impl FnMut(Progress<'_>),
@@ -1579,6 +1716,7 @@ fn copy_file_content(
     let mut input = open_for_read(source)?;
     #[cfg(windows)]
     if !append && _native.try_link(&input, source, meta, target, previous, cancel)? {
+        progress(logical_progress(source, meta.len(), ProgressPhase::Linked));
         return Ok(());
     }
     #[cfg(windows)]
@@ -1611,7 +1749,7 @@ fn copy_file_content(
     #[cfg(not(windows))]
     let sparse = false;
     if !sparse {
-        let mut buffer = vec![0; 256 * 1024];
+        let mut buffer = take_buffer();
         loop {
             check_cancel(cancel)?;
             let count = input.read(&mut buffer)?;
@@ -1629,6 +1767,7 @@ fn copy_file_content(
                 phase: ProgressPhase::Data,
             });
         }
+        COPY_BUFFER.set(buffer);
     }
     ensure_unchanged(source, meta)?;
     if !sparse && copied != meta.len() {
@@ -1647,6 +1786,26 @@ fn copy_file_content(
         Some(FileTime::from_last_access_time(meta)),
         Some(FileTime::from_last_modification_time(meta)),
     )?;
+    if verify {
+        use std::io::Seek;
+        temp.as_file_mut().rewind()?;
+        if append && let Some(previous) = previous {
+            compare_range(
+                &mut open_for_read(target)?,
+                temp.as_file_mut(),
+                previous.len(),
+                cancel,
+            )?;
+        }
+        input.rewind()?;
+        compare_range(&mut input, temp.as_file_mut(), meta.len(), cancel)?;
+        if temp.as_file_mut().stream_position()? != temp.as_file().metadata()?.len() {
+            return Err(io::Error::other(
+                "Die geprüfte Kopie enthält zusätzliche Daten.",
+            ));
+        }
+        ensure_unchanged(source, meta)?;
+    }
     let published = publish_checked(temp, target, previous, cancel)?;
     #[cfg(windows)]
     _native.copy_basic_attributes(
@@ -2149,6 +2308,8 @@ mod tests {
                 descriptions: None,
                 ignore: None,
                 filter: Some(&filter),
+                verify: false,
+                created: None,
                 before_entry: None,
             },
             &AtomicBool::new(false),
@@ -2265,6 +2426,8 @@ mod tests {
             descriptions: None,
             ignore: Some(&ignore),
             filter: None,
+            verify: false,
+            created: None,
             before_entry: None,
         };
         let cancel = AtomicBool::new(false);
@@ -2454,6 +2617,8 @@ mod tests {
                     descriptions: None,
                     ignore: Some(&ignore),
                     filter: None,
+                    verify: false,
+                    created: None,
                     before_entry: None,
                 },
                 &cancel,
@@ -2485,4 +2650,34 @@ mod tests {
             Ordering::Greater
         );
     }
+}
+
+thread_local! { static COPY_BUFFER:std::cell::RefCell<Vec<u8>>=const{std::cell::RefCell::new(Vec::new())}; }
+fn take_buffer() -> Vec<u8> {
+    let mut buffer = COPY_BUFFER.take();
+    buffer.resize(256 * 1024, 0);
+    buffer
+}
+fn compare_range(
+    a: &mut File,
+    b: &mut File,
+    mut remaining: u64,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut buf = take_buffer();
+    let (left, right) = buf.split_at_mut(128 * 1024);
+    while remaining > 0 {
+        check_cancel(cancel)?;
+        let n = remaining.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..n])?;
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Err(io::Error::other(
+                "Datenprüfung fehlgeschlagen. Die Kopie wurde nicht veröffentlicht.",
+            ));
+        }
+        remaining -= n as u64;
+    }
+    COPY_BUFFER.set(buf);
+    Ok(())
 }

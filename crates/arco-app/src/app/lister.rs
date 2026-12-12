@@ -202,7 +202,7 @@ impl ViewerRequest {
 
 enum Loaded {
     Page(Viewer, Preview),
-    Image(image::RgbaImage),
+    Image(PathBuf, image::RgbaImage),
     Rich(PathBuf, preview::Rich),
     NoMatch,
 }
@@ -211,7 +211,7 @@ impl Loaded {
     fn initial(path: PathBuf, content: preview::Content) -> Self {
         match content {
             preview::Content::Page(mode, page) => Self::Page(Viewer::new(path, mode), page),
-            preview::Content::Image(image) => Self::Image(image),
+            preview::Content::Image(image) => Self::Image(path, image),
             preview::Content::Rich(content) => Self::Rich(path, content),
         }
     }
@@ -228,7 +228,44 @@ struct Worker {
     cancel: Arc<AtomicBool>,
 }
 
+pub(super) struct Deck {
+    pub(super) window: ListerWindow,
+    state: Rc<RefCell<State>>,
+}
+struct Document {
+    title: String,
+    path: PathBuf,
+    storage: Option<Arc<TempDir>>,
+    viewer: Option<Viewer>,
+    query: slint::SharedString,
+    syntax: bool,
+    numbers: bool,
+    zoom: i32,
+}
+impl Document {
+    fn new(title: String, path: PathBuf, storage: Option<Arc<TempDir>>) -> Self {
+        Self {
+            title,
+            path,
+            storage,
+            viewer: None,
+            query: Default::default(),
+            syntax: true,
+            numbers: false,
+            zoom: 0,
+        }
+    }
+    fn label(&self) -> String {
+        self.title
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&self.title)
+            .to_owned()
+    }
+}
 struct State {
+    docs: Vec<Document>,
+    active: usize,
     storage: Option<Arc<TempDir>>,
     viewer: Option<Viewer>,
     timer: Timer,
@@ -238,6 +275,98 @@ struct State {
 }
 
 impl State {
+    fn remember(&mut self, window: &ListerWindow) {
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            doc.viewer = self.viewer.clone().or_else(|| doc.viewer.clone());
+            doc.query = window.get_tab_query();
+            doc.zoom = window.get_zoom_percent();
+            doc.syntax = window.get_tab_syntax();
+            doc.numbers = window.get_tab_numbers();
+        }
+    }
+    fn show_tabs(&self, window: &ListerWindow) {
+        window.set_tabs(strings(self.docs.iter().map(Document::label)));
+        window.set_active_tab(self.active as i32);
+    }
+    fn switch(&mut self, window: &ListerWindow, index: usize, initial: Option<Source>) {
+        if index >= self.docs.len() {
+            return;
+        }
+        self.cancel();
+        self.active = index;
+        self.show_tabs(window);
+        let doc = &self.docs[index];
+        self.storage = doc.storage.clone();
+        let source = initial.unwrap_or_else(|| {
+            doc.viewer
+                .clone()
+                .map_or_else(|| Source::File(doc.path.clone()), Source::Restore)
+        });
+        window.set_lister_title(format!("Arco Lister – {}", doc.title).into());
+        window.set_file_title(doc.title.as_str().into());
+        self.viewer = None;
+        self.raw_path = None;
+        window.set_busy(false);
+        window.set_has_page(false);
+        window.set_has_rich(false);
+        window.set_has_image(false);
+        window.set_preview_image(Default::default());
+        window.set_preview_text(Default::default());
+        window.set_tab_query(doc.query.clone());
+        window.set_tab_syntax(doc.syntax);
+        window.set_tab_numbers(doc.numbers);
+        window.set_zoom_percent(doc.zoom);
+        clear_syntax(window.global::<Colors>());
+        match source {
+            Source::Restore(viewer) => self.request(
+                window,
+                ViewerRequest {
+                    offset: viewer.offset,
+                    viewer,
+                    find: None,
+                },
+            ),
+            Source::Loaded(loaded) => self.present(window, Ok(loaded)),
+            Source::File(path) => self.start(window, "Lese Vorschau …", move |cancel| {
+                files::check_cancel(cancel)?;
+                let content = preview::read(&path)?;
+                files::check_cancel(cancel)?;
+                Ok(Loaded::initial(path, content))
+            }),
+        }
+    }
+    fn select(&mut self, window: &ListerWindow, index: usize) {
+        if index == self.active || index >= self.docs.len() {
+            self.show_tabs(window);
+            return;
+        }
+        self.remember(window);
+        self.switch(window, index, None);
+    }
+    fn add(
+        &mut self,
+        window: &ListerWindow,
+        title: String,
+        storage: Option<Arc<TempDir>>,
+        source: Source,
+    ) {
+        let path = match &source {
+            Source::File(p) | Source::Loaded(Loaded::Image(p, _) | Loaded::Rich(p, _)) => p.clone(),
+            Source::Restore(viewer) | Source::Loaded(Loaded::Page(viewer, _)) => {
+                viewer.path.clone()
+            }
+            Source::Loaded(Loaded::NoMatch) => return,
+        };
+        if let Some(index) = self.docs.iter().position(|doc| doc.path == path) {
+            self.select(window, index);
+            return;
+        }
+        self.remember(window);
+        let next = self.docs.len();
+        self.docs.push(Document::new(title, path, storage));
+        self.switch(window, next, Some(source));
+    }
+
     fn start(
         &mut self,
         window: &ListerWindow,
@@ -287,6 +416,7 @@ impl State {
                 window.set_has_rich(false);
                 window.set_status(viewer.description(&page).into());
                 viewer.update_page(&page);
+                syntax(window, &viewer, &page.text);
                 window.set_preview_text(page.text.into());
                 window.set_has_page(true);
                 window.set_has_image(false);
@@ -296,7 +426,7 @@ impl State {
                 window.set_encoding(viewer.encoding_index());
                 self.viewer = Some(viewer);
             }
-            Ok(Loaded::Image(image)) => {
+            Ok(Loaded::Image(_, image)) => {
                 window.set_preview_image(preview::to_slint(&image));
                 window.set_has_image(true);
                 window.set_status("Bildvorschau".into());
@@ -360,6 +490,26 @@ impl State {
 }
 
 impl App {
+    pub(crate) fn open_lister_batch(&mut self, paths: Vec<PathBuf>) {
+        let mut paths = paths.into_iter();
+        let Some(first) = paths.next() else { return };
+        if !self.open_lister_window(display_path(&first), None, Source::File(first)) {
+            return;
+        }
+        if let Some(deck) = self.listers.last() {
+            let mut state = deck.state.borrow_mut();
+            let mut known: std::collections::BTreeSet<_> =
+                state.docs.iter().map(|d| d.path.clone()).collect();
+            for path in paths {
+                if known.insert(path.clone()) {
+                    state
+                        .docs
+                        .push(Document::new(display_path(&path), path, None));
+                }
+            }
+            state.show_tabs(&deck.window);
+        }
+    }
     pub(crate) fn open_lister(&mut self, path: PathBuf) {
         self.open_lister_window(display_path(&path), None, Source::File(path));
     }
@@ -413,6 +563,20 @@ impl App {
         storage: Option<Arc<TempDir>>,
         source: Source,
     ) -> bool {
+        self.listers
+            .retain(|deck| deck.window.window().is_visible());
+        if let Some(deck) = self.listers.last() {
+            deck.state
+                .borrow_mut()
+                .add(&deck.window, title, storage, source);
+            deck.window.window().set_minimized(false);
+            #[cfg(windows)]
+            {
+                use slint::winit_030::WinitWindowAccessor;
+                let _ = deck.window.window().with_winit_window(|w| w.focus_window());
+            }
+            return true;
+        }
         let window = match ListerWindow::new() {
             Ok(window) => window,
             Err(error) => {
@@ -423,10 +587,14 @@ impl App {
             }
         };
         window.set_lister_title(format!("Arco Lister – {title}").into());
-        window.set_file_title(title.into());
+        window.set_file_title(title.as_str().into());
         let light = self.ui().global::<Colors>().get_light();
         window.set_light(light);
         window.global::<Colors>().set_light(light);
+        window
+            .global::<Colors>()
+            .set_accent_index(self.profile.accent.into());
+        bind_reader(window.global::<Colors>());
         window.set_encodings(strings([
             "Automatisch",
             "UTF-8",
@@ -435,13 +603,48 @@ impl App {
             "Windows-1252",
         ]));
         let state = Rc::new(RefCell::new(State {
-            storage,
+            storage: None,
+            docs: Vec::new(),
+            active: 0,
             viewer: None,
             timer: Timer::default(),
             worker: None,
             surface: None,
             raw_path: None,
         }));
+        let weak = window.as_weak();
+        let controls = state.clone();
+        window.on_change_tab(move |index| {
+            if let Some(window) = weak.upgrade() {
+                controls.borrow_mut().select(&window, index as usize);
+            }
+        });
+        let weak = window.as_weak();
+        let controls = state.clone();
+        window.on_close_tab(move || {
+            let Some(window) = weak.upgrade() else { return };
+            let mut state = controls.borrow_mut();
+            if state.docs.len() <= 1 {
+                drop(state);
+                window.invoke_close_lister();
+                return;
+            }
+            let index = state.active;
+            state.cancel();
+            state.docs.remove(index);
+            let next = index.min(state.docs.len() - 1);
+            state.switch(&window, next, None);
+        });
+        let weak = window.as_weak();
+        let controls = state.clone();
+        window.on_reload_tab(move || {
+            if let Some(window) = weak.upgrade() {
+                let mut state = controls.borrow_mut();
+                let index = state.active;
+                state.remember(&window);
+                state.switch(&window, index, None);
+            }
+        });
         let weak_state = Rc::downgrade(&state);
         let weak = window.as_weak();
         state
@@ -556,37 +759,8 @@ impl App {
             ));
             return false;
         }
-        match source {
-            Source::Restore(viewer) => state.borrow_mut().request(
-                &window,
-                ViewerRequest {
-                    offset: viewer.offset,
-                    viewer,
-                    find: None,
-                },
-            ),
-            Source::Loaded(loaded) => {
-                let weak = window.as_weak();
-                Timer::single_shot(Duration::ZERO, move || {
-                    if let Some(window) = weak.upgrade()
-                        && window.window().is_visible()
-                    {
-                        state.borrow_mut().present(&window, Ok(loaded));
-                    }
-                });
-            }
-            Source::File(path) => {
-                state
-                    .borrow_mut()
-                    .start(&window, "Lese Vorschau …", move |cancel| {
-                        files::check_cancel(cancel)?;
-                        let content = preview::read(&path)?;
-                        files::check_cancel(cancel)?;
-                        Ok(Loaded::initial(path, content))
-                    })
-            }
-        }
-        self.listers.push(window);
+        state.borrow_mut().add(&window, title, storage, source);
+        self.listers.push(Deck { window, state });
         true
     }
 }
@@ -638,4 +812,121 @@ mod tests {
             .unwrap();
         assert_eq!(page.offset, 5);
     }
+}
+
+fn numbered(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut buffer = String::with_capacity(text.len());
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let _ = write!(buffer, "{:>5}  │  {}", index + 1, line);
+    }
+    buffer
+}
+pub(super) fn bind_reader(colors: Colors<'_>) {
+    colors.on_number_lines(|body| numbered(body.as_str()).into());
+    colors.on_page_info(|body, query| {
+        let mut info = format!("{} Zeilen im Abschnitt", body.lines().count());
+        if !query.is_empty() {
+            info.push_str(&format!(
+                "  ·  {} exakte Treffer",
+                body.matches(query.as_str()).count()
+            ));
+        }
+        info.into()
+    });
+}
+
+#[test]
+fn numbering_preserves_empty_lines_and_line_endings() {
+    assert_eq!(
+        numbered("a\r\n\nb"),
+        "    1  │  a\r\n    2  │  \n    3  │  b"
+    );
+}
+
+pub(crate) fn clear_syntax(colors: Colors<'_>) {
+    colors.invoke_cancel_syntax();
+    colors.set_syntax_request(colors.get_syntax_request().wrapping_add(1));
+    colors.set_source_lines(Default::default());
+    colors.set_language_name(Default::default());
+}
+pub(super) fn lines(data: Vec<arco_app::canvas_text::Line>) -> slint::ModelRc<crate::PaintLine> {
+    slint::ModelRc::new(slint::VecModel::from_iter(data.into_iter().map(|line| {
+        let plain = line
+            .runs
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<String>()
+            .into();
+        let parts = slint::ModelRc::new(slint::VecModel::from_iter(line.runs.into_iter().map(
+            |run| crate::PaintRun {
+                start: run.column as i32,
+                cells: run.width as i32,
+                value: run.text.into(),
+                ink: slint::Color::from_argb_encoded(run.ink),
+                fill: slint::Color::from_argb_encoded(run.background),
+                bold: run.bold,
+            },
+        )));
+        crate::PaintLine { plain, parts }
+    })))
+}
+pub(crate) fn syntax<W: ComponentHandle + 'static>(window: &W, viewer: &Viewer, body: &str)
+where
+    for<'a> Colors<'a>: slint::Global<'a, W>,
+{
+    let colors = window.global::<Colors>();
+    clear_syntax(colors);
+    if viewer.mode == PreviewMode::Hex || body.is_empty() {
+        return;
+    }
+    let id = window.global::<Colors>().get_syntax_request();
+    let light = window.global::<Colors>().get_light();
+    let weak = window.as_weak();
+    let path = viewer.path.clone();
+    // One background parser for both windows. Superseded pages relinquish
+    // their text immediately and a running job stops at the next line.
+    type Work = Box<dyn FnOnce() + Send>;
+    static WORKER: std::sync::OnceLock<Option<mpsc::Sender<Work>>> = std::sync::OnceLock::new();
+    let Some(sender) = WORKER.get_or_init(|| {
+        let (sender, queue) = mpsc::channel::<Work>();
+        std::thread::Builder::new()
+            .name("arco-syntax".into())
+            .spawn(move || {
+                for job in queue {
+                    job();
+                }
+            })
+            .ok()?;
+        Some(sender)
+    }) else {
+        return;
+    };
+    let text: Arc<str> = body.into();
+    let pending = Arc::downgrade(&text);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let token = cancel.clone();
+    let body = RefCell::new(Some(text));
+    window.global::<Colors>().on_cancel_syntax(move || {
+        cancel.store(true, Ordering::Relaxed);
+        body.borrow_mut().take();
+    });
+    let _ = sender.send(Box::new(move || {
+        if let Some(text) = pending.upgrade()
+            && let Some(doc) = arco_app::canvas_text::highlight(&path, &text, light, &token)
+            && !token.load(Ordering::Relaxed)
+        {
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                let colors = window.global::<Colors>();
+                if colors.get_syntax_request() != id {
+                    return;
+                }
+                colors.set_language_name(doc.language.into());
+                colors.set_source_columns(
+                    doc.lines.iter().map(|l| l.width).max().unwrap_or_default() as i32,
+                );
+                colors.set_source_lines(lines(doc.lines));
+            });
+        }
+    }));
 }

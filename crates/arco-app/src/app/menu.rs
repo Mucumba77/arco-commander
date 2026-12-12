@@ -34,7 +34,7 @@ const MENU: &[Category] = &[
                 "eye",
                 &[
                     ("Intern anzeigen", "view-internal"),
-                    ("Lister in eigenem Fenster", "view-separate"),
+                    ("Auswahl in Lister-Tabs öffnen", "view-separate"),
                     ("Mit Windows öffnen", "system-open"),
                     ("Öffnen mit …", "open-with"),
                     ("Interne Dateiaktionen …", "internal-verbs"),
@@ -67,6 +67,9 @@ const MENU: &[Category] = &[
                 "move",
                 &[
                     ("Transfermanager", "transfer-manager"),
+                    ("Auftragsverlauf und Wiederherstellung …", "history-local"),
+                    ("Übertragung rückgängig machen …", "undo-local"),
+                    ("Lokale Serverentwürfe öffnen", "recover-edits"),
                     ("Auftragsfortschritt anzeigen", "job-details"),
                     ("In markierte Zielordner kopieren", "copy-to-marked"),
                     (
@@ -177,6 +180,8 @@ const MENU: &[Category] = &[
                     ("Letzten lokalen Ordner öffnen", "shell-local"),
                     ("Pfad bearbeiten", "focus-path"),
                     ("Terminal im aktiven Ordner öffnen", "terminal"),
+                    ("Eingabeaufforderung in Arco", "terminal-cmd"),
+                    ("Externes Terminal öffnen", "terminal-external"),
                     ("Befehlszeile fokussieren", "focus-command-line"),
                 ],
             ),
@@ -207,6 +212,9 @@ const MENU: &[Category] = &[
         icon: "settings",
         primary: &[
             ("Suchen", "search"),
+            ("Speicherbelegung anzeigen", "disk-map"),
+            ("Git-Status und Änderungen", "git-status"),
+            ("PowerShell oder Serverbefehl …", "ps-command"),
             ("Suchen in separatem Fenster", "search-separate"),
             ("Schnellsuche", "quick-find"),
             ("Dateien vergleichen", "compare"),
@@ -219,6 +227,11 @@ const MENU: &[Category] = &[
                 "Suche und Metadaten",
                 "search",
                 &[
+                    ("Farbmarkierung setzen …", "tag-items"),
+                    ("Nach Farbmarkierung öffnen …", "tag-open"),
+                    ("Intelligenten Ordner anlegen …", "smart-save"),
+                    ("Intelligenten Ordner öffnen …", "smart-open"),
+                    ("Intelligenten Ordner entfernen …", "smart-remove"),
                     ("Nach Plugin-Feld suchen", "search-wdx"),
                     ("WDX-Suchprofile", "wdx-search-profiles"),
                     ("WDX-Feld ändern …", "wdx-edit"),
@@ -466,6 +479,11 @@ const MENU: &[Category] = &[
         icon: "settings",
         primary: &[
             ("Einstellungen", "settings"),
+            ("Design exportieren …", "theme-export"),
+            ("Design laden …", "theme-import"),
+            ("Profilsicherung erstellen", "backup-profile"),
+            ("Profilsicherung laden …", "import-backup"),
+            ("Letzten Profilstand wiederherstellen …", "restore-profile"),
             ("Sprache …", "language"),
             ("Plugin-Verwaltung …", "plugins"),
         ],
@@ -522,6 +540,8 @@ const MENU: &[Category] = &[
             ("Meldungen und letztes Ergebnis", "show-messages"),
             ("Systeminformationen", "system-information"),
             ("Windows-Version", "windows-version"),
+            ("Einrichtung und erste Schritte", "welcome"),
+            ("Nach Updates suchen …", "check-update"),
             ("Über Arco Commander", "about"),
         ],
         sections: &[],
@@ -541,6 +561,7 @@ pub(crate) fn actions() -> impl Iterator<Item = Action> {
 
 fn icon(command: &str, fallback: &'static str) -> &'static str {
     match command {
+        "terminal" | "terminal-cmd" | "terminal-external" => "terminal",
         "open" | "view" | "view-internal" | "view-separate" | "quick-view" => "eye",
         "edit" | "rename" | "multi-rename" => "edit",
         "mkdir" | "new-file" => "folderplus",

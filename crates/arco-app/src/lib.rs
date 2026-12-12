@@ -1,3 +1,5 @@
+pub mod canvas_text;
+pub mod console;
 pub mod network_batch;
 pub mod network_commands;
 pub mod network_crypto;

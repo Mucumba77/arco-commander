@@ -1,9 +1,11 @@
+export { TerminalWindow } from "terminal.slint";
+export { PaintRun, PaintLine } from "text-grid.slint";
 import { MessageCard, MessageData, MessageLevel, MessageStat, TextDraftCard, TextDraftData, TextDraftForm, TextDraftKind } from "auxiliary-dialogs.slint";
 import { DuplicateCard, DuplicateForm, DuplicateFolder } from "duplicate-dialog.slint";
 import { TransferPresetsCard, TransferPresetData, TransferNameCase } from "transfer-presets.slint";
 export { TransferPresetData } from "transfer-presets.slint";
 export { DuplicateForm, DuplicateFolder } from "duplicate-dialog.slint";
-export { MessageData, MessageLevel, MessageStat, TextDraftData, TextDraftForm, TextDraftKind } from "auxiliary-dialogs.slint";
+export { DiskTile, MessageData, MessageLevel, MessageStat, TextDraftData, TextDraftForm, TextDraftKind } from "auxiliary-dialogs.slint";
 import { ConfigurationCard, ConfigurationData, ConfigurationForm, ConfigurationItem, ConfigurationKind } from "configuration-dialog.slint";
 export { ConfigurationData, ConfigurationForm, ConfigurationItem, ConfigurationKind } from "configuration-dialog.slint";
 import { NavigationListCard, NavigationEditorCard, NavigationData, NavigationForm, NavigationRow } from "navigation-dialogs.slint";
@@ -29,6 +31,7 @@ export struct MenuSection { title: string, icon: image, rows: [CommandRow] }
 export struct MenuCategory { title: string, primary: [CommandRow], sections: [MenuSection] }
 
 export struct FileRow {
+    tag:string, git:string,
     comment: string,
     name: string,
     full-name: string,
@@ -110,6 +113,7 @@ export struct FileColumn {
 }
 
 export struct PanelData {
+    disk-used: float,
     path: string,
     rows: [FileRow],
     tabs: [PathItem],
@@ -148,6 +152,7 @@ export struct ArchiveDefaults {
 }
 
 export struct SettingsData {
+    density: int, check-updates: bool, keep-history: bool, accent-index: int,
     archives: ArchiveDefaults,
     toolbar: bool,
     panel-toolbar: bool,
@@ -598,7 +603,7 @@ component FtpProfilesCard inherits Rectangle {
     property <bool> s3-manual-token: root.s3-mode && !s3-aws-enabled.checked && s3-temporary.checked;
     property <bool> tls-mode: security.current-index < 2 || security.current-index >= 5;
     property <bool> tls-proxy-mode: security.current-index == 2 && http-forward.checked;
-    property <bool> dirty: name.text != root.data.name || folder.text != root.data.folder || address.text != root.data.address
+    out property <bool> dirty: name.text != root.data.name || folder.text != root.data.folder || address.text != root.data.address
         || user.text != root.data.user || root.proxy-address != root.data.proxy || local.text != root.data.local-directory
         || (root.local-proxy-mode ? "" : telnet-command.text) != root.data.telnet-proxy-command
         || (root.local-proxy-mode ? local-proxy-command.text : "") != root.data.local-proxy-command
@@ -642,7 +647,9 @@ component FtpProfilesCard inherits Rectangle {
         || synchronize-browsing.checked != root.data.synchronize-browsing
         || listing-cache-seconds.text != root.data.listing-cache-seconds
         || path-cache-seconds.text != root.data.path-cache-seconds;
+    property <bool> discard;
     callback select(int);
+
     callback select-folder(int);
     callback operate(string, FtpProfileData, string, string);
     callback detect-proxy(string, int);
@@ -664,14 +671,14 @@ component FtpProfilesCard inherits Rectangle {
                 selected => { root.select-folder(self.current-index); }
             }
             profile-list := ComboBox {
-                model: root.profiles; enabled: !root.busy;
+                model: root.profiles; enabled: !root.busy && !root.dirty;
                 current-index: root.selected;
                 accessible-label: @tr("Gespeicherte Verbindungen");
                 horizontal-stretch: 2;
                 selected => { root.select(self.current-index); }
             }
-            Button { text: @tr("Neu"); icon: @image-url("icons/folderplus.svg"); enabled: !root.busy; clicked => { root.select(0); } }
-            Button { text: @tr("Importieren"); icon: @image-url("icons/archive-extract.svg"); enabled: !root.busy; clicked => { root.operate("import", root.data, "", ""); } }
+            Button { text: @tr("Neu"); icon: @image-url("icons/folderplus.svg"); enabled: !root.busy && !root.dirty; clicked => { root.select(0); } }
+            Button { text: @tr("Importieren"); icon: @image-url("icons/archive-extract.svg"); enabled: !root.busy && !root.dirty; clicked => { root.operate("import", root.data, "", ""); } }
         }
         Rectangle { height: 1px; background: Colors.edge; }
         ScrollView {
@@ -989,17 +996,23 @@ component FtpProfilesCard inherits Rectangle {
                 }
             }
         }
+        if root.dirty : HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.discard ? @tr("Eingaben wirklich verwerfen?") : @tr("Vor dem Wechsel speichern oder Änderungen verwerfen."); color: Colors.muted; vertical-alignment: center; horizontal-stretch: 1; }
+            if root.discard : Button { text: @tr("Weiter bearbeiten"); clicked => { root.discard = false; } }
+            Button { text: @tr("Verwerfen"); destructive: true; clicked => { if (root.discard) { root.discard = false; root.select(root.selected); } else { root.discard = true; } } }
+        }
         if root.notice != "" : Text { text: root.notice; wrap: word-wrap; color: Colors.text; }
         Rectangle { height: 1px; background: Colors.edge; }
         HorizontalLayout {
             spacing: 8px;
             Button {
                 text: @tr("Löschen"); destructive: true; icon: @image-url("icons/trash.svg");
-                enabled: root.selected > 0 && !root.busy;
+                enabled: root.selected > 0 && !root.busy && !root.dirty;
                 clicked => { root.operate("delete", root.data, "", ""); }
             }
             Text { text: root.dirty ? @tr("Ungespeicherte Änderungen") : @tr("Profil unverändert"); overflow: elide; min-width: 0px; color: root.dirty ? Colors.archive : Colors.muted; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; }
-            Button { text: @tr("Schließen"); clicked => { root.close(); } }
+            Button { text: @tr("Schließen"); enabled: !root.dirty; clicked => { root.close(); } }
             Button {
                 text: "SCP…";
                 accessible-label: @tr("SCP-Dateitransfer");
@@ -1130,6 +1143,7 @@ component FtpProfilesCard inherits Rectangle {
     }
 
     changed revision => {
+        root.discard = false;
         profile-list.current-index = root.selected;
         name.text = root.data.name;
         folder.text = root.data.folder;
@@ -2228,7 +2242,7 @@ component FilePanel inherits Rectangle {
     property <bool> show-attributes: !root.custom-view && root.data.detailed && self.width >= (root.show-wdx ? 700px : 385px);
     property <length> list-size: Typography.size(root.settings.list-font-size);
     property <string> list-family: Typography.family(root.settings.list-font);
-    property <length> row-height: root.data.thumbnails ? 82px : root.list-size + 12px;
+    property <length> row-height: root.data.thumbnails ? 82px : root.list-size + (root.settings.density == 0 ? 7px : root.settings.density == 2 ? 19px : 12px);
     property <length> extension-width: max(53px, root.list-size * 4);
     property <length> size-width: max(77px, root.list-size * 5.8);
     property <length> date-width: max(105px, root.list-size * 8.4);
@@ -2242,6 +2256,7 @@ component FilePanel inherits Rectangle {
     callback context-row(int, bool);
     callback drag-row(int);
     callback select-tab(int);
+    callback drop-tab(int,int);
     callback return-to-list();
     border-width: 1px;
     border-radius: 10px;
@@ -2307,7 +2322,15 @@ component FilePanel inherits Rectangle {
                 width: 70px;
                 selected(value) => { root.navigate(value); root.return-to-list(); }
             }
-            DetailCell { text: root.data.volume; horizontal-stretch: 1; }
+            VerticalLayout {
+                horizontal-stretch: 1; alignment: center; spacing: 4px;
+                DetailCell { text: root.data.volume; }
+                if root.data.disk-used >= 0 && root.width > 490px : Rectangle {
+                    height: 3px; border-radius: 2px; background: Colors.edge;
+                    Rectangle { width: parent.width * clamp(root.data.disk-used, 0, 1); height: 100%; border-radius: 2px;
+                        background: root.data.disk-used >= 0.95 ? #eb6262 : root.data.disk-used >= 0.85 ? Colors.archive : Colors.accent; }
+                }
+            }
             if root.settings.history-buttons : NavButton { icon: @image-url("icons/back.svg"); label: @tr("Zurück"); clicked => { root.action("back"); } }
             if root.settings.history-buttons : NavButton { icon: @image-url("icons/forward.svg"); label: @tr("Vorwärts"); clicked => { root.action("forward"); } }
             NavButton { icon: @image-url("icons/drive.svg"); label: @tr("Zum Laufwerksstamm"); clicked => { root.action("root"); } }
@@ -2397,6 +2420,7 @@ component FilePanel inherits Rectangle {
             if root.settings.folder-tabs : Flickable {
                 height: 34px;
                 horizontal-stretch: 1;
+                interactive: false;
                 viewport-width: max(self.width, root.data.tabs.length * 112px);
                 viewport-height: self.height;
                 viewport-x: min(0px, max(self.width - self.viewport-width, -root.data.tab * 112px));
@@ -2409,15 +2433,17 @@ component FilePanel inherits Rectangle {
                         VerticalLayout {
                             Button {
                                 text: tab.label;
+                                draggable: true;
+                                dragged(dx) => { root.drop-tab(i, clamp(i + round(dx / 112px), 0, root.data.tabs.length - 1)); }
                                 width: 108px; elide-text: true;
                                 icon: tab.has-icon ? tab.custom-icon : tab.locked ? @image-url("icons/lock.svg") : @image-url("");
                                 checkable: true;
-                                checked: root.data.tab == i;
+                                checked: root.active && root.data.tab == i;
                                 accessible-label: tab.path;
                                 clicked => { root.select-tab(i); root.return-to-list(); }
                                 Tooltip { text: @markdown("\{tab.label}\n\{tab.path}"); }
                             }
-                            if tab.has-tint : Rectangle { height: 3px; border-radius: 1px; background: tab.tint; }
+                            if tab.has-tint || (root.data.tab == i && !root.active) : Rectangle { height: 3px; border-radius: 1px; background: tab.has-tint ? tab.tint : Colors.muted; }
                         }
                     }
                 }
@@ -2426,13 +2452,31 @@ component FilePanel inherits Rectangle {
             if root.settings.folder-tabs : NavButton { icon: @image-url("icons/close.svg"); label: @tr("Tab schließen"); clicked => { root.action("close-tab"); } }
             if root.settings.folder-tabs : NavButton { icon: @image-url("icons/settings.svg"); label: @tr("Ordner-Tab verwalten"); clicked => { root.action("tab-menu"); } }
             if !root.settings.folder-tabs : Rectangle { horizontal-stretch: 1; }
+            Timer {
+                interval: 70ms;
+                running: quick-filter.ticks > 0;
+                triggered => {
+                    quick-filter.ticks -= 1;
+                    if (quick-filter.ticks == 0 && root.active && root.data.path == quick-filter.origin && root.data.tab == quick-filter.tab) {
+                        root.filter(quick-filter.text);
+                    }
+                }
+            }
             quick-filter := LineEdit {
+                property <int> ticks;
+                property <string> origin;
+                property <int> tab;
                 text: root.data.filter;
                 placeholder-text: @tr("Schnellfilter");
                 accessible-label: root.side + @tr(" Schnellfilter");
                 width: 112px;
-                edited(value) => { root.filter(value); }
-                accepted => { root.return-to-list(); }
+                edited(value) => {
+                    self.origin = root.data.path;
+                    self.tab = root.data.tab;
+                    self.ticks = value == "" || !root.active ? 0 : 2;
+                    if (value == "" || !root.active) { root.filter(value); }
+                }
+                accepted => { self.ticks = 0; root.filter(self.text); root.return-to-list(); }
             }
         }
         if root.tree-data.shown : FolderTree {
@@ -2497,11 +2541,11 @@ component FilePanel inherits Rectangle {
                         border-width: root.active && root.cursor == i ? 1px : 0px;
                         border-color: Colors.accent;
                         accessible-role: list-item;
-                        accessible-label: row.full-name + " " + row.info + " " + row.time + " " + row.attributes;
+                        accessible-label: row.full-name + " " + row.git + " " + row.tag + " " + row.info + " " + row.time + " " + row.attributes;
                         HorizontalLayout {
                             padding-left: 7px;
                             spacing: 2px;
-                            if !root.data.thumbnails : FileGlyph { kind: row.icon; width: 16px; height: 16px; }
+                            if !root.data.thumbnails : FileGlyph { kind: row.icon; width: root.settings.density == 0 ? 16px : 19px; height: self.width; }
                             if root.data.thumbnails : Rectangle {
                                 width: 108px;
                                 height: 72px;
@@ -2522,6 +2566,12 @@ component FilePanel inherits Rectangle {
                                     x: (parent.width - self.width) / 2;
                                     y: (parent.height - self.height) / 2;
                                 }
+                            }
+                            if row.git != "" : Text { text: row.git; font-family: "Consolas"; font-size: 11px; color: Colors.accent; vertical-alignment: center; Tooltip { text: @markdown("Git · M geändert · A hinzugefügt · D gelöscht · ?? unversioniert · … gemischt"); } }
+                            if row.tag != "" : Rectangle {
+                                width: 7px; height: 7px; border-radius: 4px;
+                                background: row.tag == "Wichtig" ? #ea6262 : row.tag == "Prüfen" ? #eba847 : row.tag == "Erledigt" ? #21bf92 : #569ae7;
+                                Tooltip { text: @markdown("\{row.tag}"); }
                             }
                             Text { text: root.data.detailed && (!root.custom-view || root.data.custom-extension) ? row.name : row.full-name; color: row.custom-color ? (Colors.light ? row.light-color : row.dark-color) : (row-box.tinted ? row-box.ink : Colors.text); font-family: root.list-family; font-size: root.list-size; font-weight: 400; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
                             if root.data.detailed && !root.custom-view : DetailCell { color: row-box.tinted ? row-box.ink : Colors.muted; width: root.extension-width; text: row.extension; font-family: root.list-family; font-size: root.list-size; }
@@ -2620,7 +2670,7 @@ component SettingsCard inherits Rectangle {
     property <[string]> page-details: [@tr("Sprache und Erscheinungsbild der Anwendung."), @tr("Sichtbare Leisten und Aufbau der Dateifenster."), @tr("Auswahl, versteckte Dateien und Schnellsuche."), @tr("Befehle suchen und eigene Tastenkürzel zuweisen."), @tr("Schrift und Größe mit direkter Vorschau."), @tr("Geschwindigkeit, Protokoll und Dateieigenschaften."), @tr("Externe Werkzeuge für Bearbeitung und Suche."), @tr("Kompression, Verschlüsselung und Herkunft entpackter Dateien.")];
     changed error => { if (root.error != "" && root.error-page >= 0) { root.page = root.error-page; } }
     changed initial-page => { root.page = root.initial-page; }
-    property <bool> dirty: root.draft != root.current || root.shortcut-dirty;
+    out property <bool> dirty: root.draft != root.current || root.shortcut-dirty;
     in property <[ShortcutRow]> shortcut-commands;
     in property <[ShortcutRow]> shortcut-assigned;
     in property <string> shortcut-query;
@@ -2636,6 +2686,11 @@ component SettingsCard inherits Rectangle {
     callback apply(SettingsData, bool);
     callback close();
     property <int> page: root.initial-page;
+    pure callback matches-page(string,int,string)->bool;
+    property <int> density: root.current.density;
+    property <bool> check-updates: root.current.check-updates;
+    property <bool> keep-history: root.current.keep-history;
+    property <int> accent-index: root.current.accent-index;
     property <bool> toolbar: root.current.toolbar;
     property <bool> panel-toolbar: root.current.panel-toolbar;
     property <bool> drive-buttons: root.current.drive-buttons;
@@ -2678,6 +2733,7 @@ component SettingsCard inherits Rectangle {
     changed applied-revision => { root.reset-draft(); }
     changed current => { root.reset-draft(); }
     function reset-draft() {
+        root.keep-history = root.current.keep-history; root.check-updates = root.current.check-updates; root.density = root.current.density; root.accent-index = root.current.accent-index;
         root.toolbar = root.current.toolbar;
         root.panel-toolbar = root.current.panel-toolbar;
         root.drive-buttons = root.current.drive-buttons;
@@ -2718,6 +2774,7 @@ component SettingsCard inherits Rectangle {
         root.ntfs-copy-links = root.current.ntfs.copy-links;
     }
     property <SettingsData> draft: {
+        keep-history: root.keep-history, check-updates: root.check-updates, density: root.density, accent-index: root.accent-index,
         archives: root.archives,
         toolbar: root.toolbar, panel-toolbar: root.panel-toolbar, drive-buttons: root.drive-buttons,
         drive-list: root.drive-list, folder-tabs: root.folder-tabs, current-path: root.current-path,
@@ -2747,7 +2804,13 @@ component SettingsCard inherits Rectangle {
     FocusScope {
         width: 100%; height: 100%; focus-on-tab-navigation: false;
         key-pressed(event) => {
+            if (!root.shortcut-recording && event.modifiers.control && event.text == "f") {
+                settings-search.focus();
+                return accept;
+            }
             if (!root.shortcut-recording && event.modifiers.control && (event.text == Key.PageUp || event.text == Key.PageDown)) {
+                settings-search.text = "";
+                settings-search.empty-result = false;
                 root.page = Math.mod(root.page + (event.text == Key.PageUp ? 7 : 1), 8);
                 if (root.page != 3) { root.edit-shortcut("stop", ""); }
                 return accept;
@@ -2766,10 +2829,30 @@ component SettingsCard inherits Rectangle {
                     width: 178px;
                     alignment: start;
                     spacing: 5px;
+                    settings-search := LineEdit {
+                        property <bool> empty-result;
+                        placeholder-text: @tr("Einstellung suchen"); accessible-label: self.placeholder-text;
+                        edited(query) => {
+                            self.empty-result = false;
+                            if (root.matches-page(query, 0, root.page-titles[0])) { root.page = 0; }
+                            else if (root.matches-page(query, 1, root.page-titles[1])) { root.page = 1; }
+                            else if (root.matches-page(query, 2, root.page-titles[2])) { root.page = 2; }
+                            else if (root.matches-page(query, 3, root.page-titles[3])) { root.page = 3; }
+                            else if (root.matches-page(query, 4, root.page-titles[4])) { root.page = 4; }
+                            else if (root.matches-page(query, 5, root.page-titles[5])) { root.page = 5; }
+                            else if (root.matches-page(query, 6, root.page-titles[6])) { root.page = 6; }
+                            else if (root.matches-page(query, 7, root.page-titles[7])) { root.page = 7; }
+                            else { self.empty-result = true; }
+                        }
+                    }
+                    if settings-search.empty-result : Text {
+                        text: @tr("Keine passende Kategorie"); color: Colors.muted; wrap: word-wrap;
+                    }
                     for label[index] in root.page-titles : ActionButton {
+                        visible: root.matches-page(settings-search.text, index, label);
                         property <int> cycle: root.focus-cycle;
                         property <int> active-page: root.page;
-                        changed active-page => { if (index == root.page) { self.focus(); } }
+                        changed active-page => { if (!settings-search.has-focus && index == root.page) { self.focus(); } }
                         changed cycle => { if (self.cycle > 0 && index == root.page) { self.focus(); } }
                         text: label;
                         min-height: 32px;
@@ -2796,6 +2879,17 @@ component SettingsCard inherits Rectangle {
                             alignment: start; spacing: 10px;
                             FormSection { title: @tr("Oberflächensprache");
                                 ComboBox { model: root.languages; current-index <=> root.language; accessible-label: @tr("Oberflächensprache"); }
+                            }
+                            FormSection { title: @tr("Zeilenabstand und Akzentfarbe");
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ComboBox { model: [@tr("Kompakt"), @tr("Standard"), @tr("Komfortabel")]; current-index <=> root.density; accessible-label: @tr("Zeilenabstand"); }
+                                    ComboBox { model: [@tr("Minze"), @tr("Blau"), @tr("Lavendel"), @tr("Aprikose")]; current-index <=> root.accent-index; accessible-label: @tr("Akzentfarbe"); }
+                                }
+                                Rectangle { height: 6px; border-radius: 3px; background: root.accent-index == 1 ? #80c4ff : root.accent-index == 2 ? #c0a3ff : root.accent-index == 3 ? #ffbb7e : #62dfc0; }
+                            }
+                            FormSection { title: @tr("Aktualisierungen");
+                                CheckBox { text: @tr("Beim Start auf GitHub nach Updates suchen"); checked <=> root.check-updates; }
                             }
                             FormSection { title: @tr("Farbschema");
                                 CheckBox { text: @tr("Windows-Farbschema verwenden"); checked <=> root.system-theme; }
@@ -2945,6 +3039,8 @@ component SettingsCard inherits Rectangle {
                                 FieldLabel { text: @tr("Parallele SFTP-Downloads ab (KiB)"); }
                                 LineEdit { text <=> root.parallel-sftp-minimum; placeholder-text: "0"; accessible-label: @tr("Parallele SFTP-Downloads ab (KiB)"); }
                                 DetailCell { text: @tr("0 lädt jede SFTP-Datei über eine Verbindung."); }
+                                CheckBox { text: @tr("Lokalen Auftragsverlauf für Wiederherstellung speichern"); checked <=> root.keep-history; }
+                                DetailCell { text: @tr("Enthält vollständige Dateipfade. Bis zu 100 abgeschlossene Aufträge."); }
                                 Text { text: @tr("Protokolldatei"); color: Colors.muted; }
                                 LineEdit { text <=> root.transfer-log; placeholder-text: @tr("Absoluter Pfad (optional)"); accessible-label: @tr("Protokolldatei"); }
                                 CheckBox { text: @tr("Dateikommentare mitführen"); checked <=> root.transfer-comments; }
@@ -3146,6 +3242,14 @@ component QuickView inherits Rectangle {
 }
 
 export component ListerWindow inherits Window {
+    in property <[string]> tabs;
+    in property <int> active-tab;
+    in-out property <string> tab-query;
+    in-out property <bool> tab-syntax: true;
+    in-out property <bool> tab-numbers;
+    callback change-tab(int);
+    callback close-tab();
+    callback reload-tab();
     title: root.lister-title;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
@@ -3170,7 +3274,7 @@ export component ListerWindow inherits Window {
     in property <string> status;
     in property <string> preview-text;
     in property <image> preview-image;
-    property <int> zoom-percent;
+    in-out property <int> zoom-percent;
     property <int> focus-cycle;
     changed focus-cycle => { if (root.focus-cycle < 0 || (!root.has-page && !root.has-image && !root.has-rich)) { close-button.focus(); } }
     out property <PreviewBounds> rich-bounds: {
@@ -3195,6 +3299,11 @@ export component ListerWindow inherits Window {
         focus-on-tab-navigation: false;
         init => { self.focus(); Palette.color-scheme = root.light ? ColorScheme.light : ColorScheme.dark; }
         key-pressed(event) => {
+            if event.modifiers.control && (event.text == "w" || event.text == "W") { root.close-tab(); return accept; }
+            if event.modifiers.control && (event.text == Key.Tab || event.text == Key.Backtab || event.text == Key.PageUp || event.text == Key.PageDown) {
+                root.change-tab(Math.mod(root.active-tab + (event.modifiers.shift || event.text == Key.Backtab || event.text == Key.PageUp ? -1 : 1) + root.tabs.length,max(root.tabs.length,1)));return accept;
+            }
+            if event.text == Key.F5 {root.reload-tab();return accept;}
             if event.text == Key.Escape { root.close-lister(); return accept; }
             if event.modifiers.alt && event.text == Key.Return {
                 root.toggle-fullscreen();
@@ -3229,6 +3338,26 @@ export component ListerWindow inherits Window {
                 subtitle: root.file-title;
                 wrap-subtitle: false;
             }
+            HorizontalLayout {
+                height: 34px; spacing: 5px;
+                NavButton { icon:@image-url("icons/back.svg");label:@tr("Vorheriger Tab");enabled:root.active-tab>0;clicked=>{root.change-tab(root.active-tab - 1);} }
+                Flickable {
+                    viewport-height:self.height;horizontal-stretch:1;
+                    viewport-width:max(self.width, root.tabs.length * 164px);
+                    viewport-x:min(0px,max(self.width - self.viewport-width,-root.active-tab * 164px));
+                    HorizontalLayout {
+                        width:parent.viewport-width;alignment:start;spacing:4px;
+                        for title[i] in root.tabs:Button {
+                            text:title; width:160px; elide-text:true; primary:i == root.active-tab;
+                            clicked=>{root.change-tab(i);}
+                            Tooltip { text:@markdown("\{title}"); }
+                        }
+                    }
+                }
+                NavButton { icon:@image-url("icons/forward.svg");label:@tr("Nächster Tab");enabled:root.active-tab + 1 < root.tabs.length;clicked=>{root.change-tab(root.active-tab + 1);} }
+                NavButton { icon:@image-url("icons/refresh.svg"); label:@tr("Tab neu laden (F5)"); clicked=>{root.reload-tab();} }
+                NavButton { icon:@image-url("icons/close.svg"); label:@tr("Tab schließen (Strg+W)"); clicked=>{root.close-tab();} }
+            }
             if root.busy : ProgressRail { height: 4px; indeterminate: true; }
             Rectangle {
                 vertical-stretch: 1;
@@ -3242,6 +3371,9 @@ export component ListerWindow inherits Window {
                     encoding: root.encoding;
                     encodings: root.encodings;
                     body: root.preview-text;
+                    query <=> root.tab-query;
+                    show-lines <=> root.tab-numbers;
+                    syntax-enabled <=> root.tab-syntax;
                     navigate(action) => { root.navigate(action); }
                     control(operation, value, option) => { root.control(operation, value, option); }
                 }
@@ -3351,6 +3483,7 @@ export component MainWindow inherits Window {
     in property <bool> navigation-linked;
     in property <bool> stacked;
     in property <SettingsData> settings;
+    pure callback settings-match(string,int,string)->bool;
     in property <bool> settings-open;
     in property <SettingsData> settings-current;
     in property <int> settings-page;
@@ -3406,6 +3539,8 @@ export component MainWindow inherits Window {
     in property <bool> job-pausable;
     in property <bool> job-paused;
     callback job-pause();
+    in property <string> local-rate;
+    callback change-rate(string)->bool;
     callback browse-operation-target() -> string;
     in property <string> dialog-kind;
     in property <int> dialog-revision;
@@ -3432,6 +3567,9 @@ export component MainWindow inherits Window {
     in property <TransferManagerData> transfer-manager-data;
     in property <[NetworkTransferRow]> network-transfers;
     in property <int> network-transfer-count;
+    in-out property <bool> verify-copy;
+    in-out property <bool> preview-copy;
+    private property <bool> draft-guard;
     in-out property <int> dialog-transfer-filter;
     in-out property <PackSelection> dialog-pack-selection;
     in property <SyncOptionsData> sync-draft;
@@ -3513,6 +3651,7 @@ export component MainWindow inherits Window {
     callback drive-letter(string) -> bool;
     callback drag-row(int, int);
     callback select-tab(int, int);
+    callback drop-tab(int,int,int);
     callback submit(string, string, int);
     in property <string> rename-extension;
     in property <bool> rename-separate;
@@ -3626,11 +3765,11 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             if (root.drive-side >= 0) { return reject; }
             if (root.settings-open) {
-                if (event.text == Key.Escape) { root.action("close-settings"); return accept; }
+                if (event.text == Key.Escape && !root.draft-guard) { root.action("close-settings"); return accept; }
                 return reject;
             }
             if (root.dialog-kind != "") {
-                if (event.text == Key.Escape) { root.action("close-dialog"); return accept; }
+                if (event.text == Key.Escape && (root.dialog-kind != "ftp-profiles" || !root.draft-guard)) { root.action("close-dialog"); return accept; }
                 return reject;
             }
             if (root.job-activity-open && event.text == Key.Escape) {
@@ -3672,7 +3811,7 @@ export component MainWindow inherits Window {
                     Rectangle { width: 1px; background: Colors.edge; }
                     NavButton { icon: @image-url("icons/archive.svg"); label: @tr("Dateien packen"); clicked => { root.action("zip-pack"); } }
                     NavButton { icon: @image-url("icons/archive-extract.svg"); label: @tr("Archiv entpacken"); clicked => { root.action("zip-extract"); } }
-                    NavButton { icon: @image-url("icons/network.svg"); label: @tr("FTP-Verbindungen"); clicked => { root.action("ftp-profiles"); } }
+                    NavButton { icon: @image-url("icons/network.svg"); label: @tr("Netzwerkprofile"); clicked => { root.action("ftp-profiles"); } }
                     Rectangle { width: 1px; background: Colors.edge; }
                     NavButton { icon: @image-url("icons/search.svg"); label: @tr("Dateien suchen"); clicked => { root.action("search"); } }
                     NavButton { icon: @image-url("icons/compare.svg"); label: @tr("Dateiinhalt vergleichen"); clicked => { root.action("compare"); } }
@@ -3743,6 +3882,7 @@ export component MainWindow inherits Window {
                     context-row(index, extended) => { root.context-row(0, index, extended); }
                     drag-row(index) => { root.drag-row(0, index); }
                     select-tab(index) => { root.select-tab(0, index); }
+                    drop-tab(first,last) => {root.drop-tab(0,first,last);}
                     return-to-list => { root.focus-panels(); }
                 }
                 right-view := FilePanel {
@@ -3769,6 +3909,7 @@ export component MainWindow inherits Window {
                     context-row(index, extended) => { root.context-row(1, index, extended); }
                     drag-row(index) => { root.drag-row(1, index); }
                     select-tab(index) => { root.select-tab(1, index); }
+                    drop-tab(first,last) => {root.drop-tab(1,first,last);}
                     return-to-list => { root.focus-panels(); }
                 }
                 if root.quick-open : QuickView {
@@ -3863,14 +4004,14 @@ export component MainWindow inherits Window {
             }
             if root.settings.function-keys : HorizontalLayout {
                 spacing: 6px;
-                ActionButton { icon: @image-url("icons/refresh.svg"); text: root.button-label("Neu laden", root.shortcut-labels.refresh); clicked => { root.action("refresh"); } }
-                ActionButton { icon: @image-url("icons/eye.svg"); text: root.button-label(@tr("Anzeigen"), root.shortcut-labels.view); clicked => { root.action("view"); } }
-                ActionButton { icon: @image-url("icons/edit.svg"); text: root.button-label(@tr("Bearbeiten"), root.shortcut-labels.edit); clicked => { root.action("edit"); } }
-                ActionButton { icon: @image-url("icons/copy.svg"); text: root.button-label(@tr("Kopieren"), root.shortcut-labels.copy); clicked => { root.action("copy"); } }
-                ActionButton { icon: @image-url("icons/move.svg"); text: root.button-label(@tr("Verschieben"), root.shortcut-labels.move-file); clicked => { root.action("move"); } }
-                ActionButton { icon: @image-url("icons/folderplus.svg"); text: root.button-label(@tr("Neuer Ordner"), root.shortcut-labels.mkdir); clicked => { root.action("mkdir"); } }
-                ActionButton { icon: @image-url("icons/trash.svg"); text: root.button-label("Löschen", root.shortcut-labels.delete); clicked => { root.action("delete"); } }
-                Rectangle { horizontal-stretch: 1; }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/refresh.svg"); text: root.button-label("Neu laden", root.shortcut-labels.refresh); clicked => { root.action("refresh"); } }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/eye.svg"); text: root.button-label(@tr("Anzeigen"), root.shortcut-labels.view); clicked => { root.action("view"); } }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/edit.svg"); text: root.button-label(@tr("Bearbeiten"), root.shortcut-labels.edit); clicked => { root.action("edit"); } }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/copy.svg"); text: root.button-label(@tr("Kopieren"), root.shortcut-labels.copy); clicked => { root.action("copy"); } }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/move.svg"); text: root.button-label(@tr("Verschieben"), root.shortcut-labels.move-file); clicked => { root.action("move"); } }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/folderplus.svg"); text: root.button-label(@tr("Neuer Ordner"), root.shortcut-labels.mkdir); clicked => { root.action("mkdir"); } }
+                ActionButton { horizontal-stretch: 1; icon: @image-url("icons/trash.svg"); text: root.button-label("Löschen", root.shortcut-labels.delete); clicked => { root.action("delete"); } }
+
             }
             HorizontalLayout {
                 spacing: 8px;
@@ -3916,6 +4057,8 @@ export component MainWindow inherits Window {
                 target: root.job-target;
                 pausable: root.job-pausable;
                 paused: root.job-paused;
+                rate: root.local-rate;
+                set-rate(value) => {return root.change-rate(value);}
                 pause => { root.job-pause(); }
                 cancel => { root.action("cancel-job"); }
                 hide-progress => { root.job-expanded = false; root.focus-panels(); }
@@ -3929,6 +4072,9 @@ export component MainWindow inherits Window {
                 focus-cycle: root.dialog-focus-cycle;
                 width: min(980px, parent.width - 36px);
                 height: min(680px, parent.height - 36px);
+                init => { root.draft-guard = self.dirty; }
+                changed dirty => { root.draft-guard = self.dirty; }
+                matches-page(query, index, label) => { return root.settings-match(query, index, label); }
                 current: root.settings-current;
                 initial-page: root.settings-page;
                 languages: root.settings-languages;
@@ -4040,6 +4186,8 @@ export component MainWindow inherits Window {
                 height: min(parent.height - 30px, 700px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
+                init => { root.draft-guard = self.dirty; }
+                changed dirty => { root.draft-guard = self.dirty; }
                 profiles: root.ftp-profile-names;
                 folders: root.ftp-folder-names;
                 folder-index: root.ftp-folder-index;
@@ -4138,7 +4286,7 @@ export component MainWindow inherits Window {
             background: #050a14a8; width: 100%; height: 100%; TouchArea { }
             MessageCard {
                 width: min(parent.width - 32px, self.expanded && root.message-data.wide ? 1000px : 780px);
-                height: min(parent.height - 32px, (self.expanded ? 460px + clamp(root.message-data.details-lines - 4, 0, 16) * 18px : 320px) + (root.message-data.stats.length > 0 ? 76px : 0px) + (root.message-data.options.length > 0 ? 70px : 0px));
+                height: min(parent.height - 32px, (root.message-data.tiles.length > 0 ? (self.expanded ? 590px : 436px) : self.expanded ? 460px + clamp(root.message-data.details-lines - 4, 0, 16) * 18px : 320px) + (root.message-data.stats.length > 0 ? 76px : 0px) + (root.message-data.options.length > 0 ? 70px : 0px));
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                 data: root.message-data; feedback: root.message-feedback; waiting: root.message-waiting + root.pending-result-count;
                 revision: root.dialog-revision; focus-cycle: root.dialog-focus-cycle;
@@ -4345,6 +4493,8 @@ export component MainWindow inherits Window {
                 choices-label: root.dialog-options-label;
                 filters: root.dialog-transfer-filters;
                 filter-index <=> root.dialog-transfer-filter;
+                verify-copy <=> root.verify-copy;
+                preview-copy <=> root.preview-copy;
                 confirm-label: root.dialog-confirm-label;
                 start(value, second, choice) => { root.submit(value, second, choice); }
                 dismiss => { root.action("close-dialog"); }

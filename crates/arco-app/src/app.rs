@@ -49,10 +49,11 @@ mod network_watch;
 pub(crate) use job_progress::Description as JobDescription;
 mod keyboard;
 mod pointer;
+pub(crate) mod product;
 mod settings;
 pub(crate) use settings::SettingsPage;
 mod linked_navigation;
-mod lister;
+pub(crate) mod lister;
 pub(crate) mod menu;
 mod metadata_actions;
 mod metadata_edit;
@@ -67,6 +68,7 @@ mod selection_tools;
 mod shell_panel;
 mod sync_actions;
 mod tabs;
+mod terminal;
 mod text_compare;
 mod thumbnails;
 mod transfer_presets;
@@ -99,6 +101,7 @@ pub(crate) use rename_setup::Setup as RenameSetup;
 pub(crate) use sync_actions::{NetworkCopy, SyncReview, SyncSetup};
 pub(crate) use transfer_queue::ConflictTicket;
 pub(crate) use transfer_queue::TransferTask;
+pub(crate) use transfer_queue::journal::Action as JournalAction;
 pub(crate) use view_setup::Setup as ViewSetup;
 pub(crate) use wdx::SearchTarget as WdxSearchTarget;
 pub(crate) use wdx::{EditInput as WdxEditInput, EditTarget as WdxEditTarget};
@@ -123,6 +126,15 @@ pub enum Navigation {
 }
 
 pub enum Outcome {
+    Release(product::Release),
+    Space(product::UsageMap),
+    GitStatus {
+        side: usize,
+        request: u64,
+        path: PathBuf,
+        summary: String,
+        marks: std::collections::BTreeMap<PathBuf, String>,
+    },
     UtilityReady(utilities::Task),
     UtilityReport(utilities::Report),
     Properties(Box<properties::Sheet>),
@@ -135,6 +147,7 @@ pub enum Outcome {
     FileComment(PathBuf, Option<String>),
     PrintPreview(String, String),
     TransferFinished(TransferReport),
+    TransferReview(Box<TransferTask>, String),
     ClipboardText(String),
     Entries {
         side: usize,
@@ -145,6 +158,7 @@ pub enum Outcome {
         scope: arco_core::view_settings::Scope,
     },
     Report(String, TransferReport),
+    UndoResult(Vec<transfer_queue::journal::Receipt>, TransferReport),
     RenamePreview(rename::Plan),
     RenameNameList(rename_setup::NameList, Option<tempfile::TempDir>),
     Renamed(rename::Plan),
@@ -246,6 +260,8 @@ pub enum Outcome {
 }
 
 enum Event {
+    UpdateAvailable(product::Release),
+    RecoveryAvailable,
     Load {
         side: usize,
         id: u64,
@@ -414,9 +430,11 @@ impl JobContext {
     fn measured_progress(&self, detail: String, sample: job_progress::Sample) {
         let fraction = sample
             .total
+            .map(|n| n.saturating_add(sample.logical))
             .filter(|&total| total > 0)
             .map_or(-1.0, |total| {
-                (sample.completed.min(total) as f64 / total as f64) as f32
+                (sample.completed.saturating_add(sample.logical).min(total) as f64 / total as f64)
+                    as f32
             });
         let _ = self.sender.send(Event::Progress {
             detail,
@@ -638,7 +656,8 @@ pub struct App {
     pub(crate) rename_draft: Option<crate::commands::RenameDraft>,
     pub viewer: Option<Viewer>,
     pub staged_preview: Option<StagedPreview>,
-    listers: Vec<crate::ListerWindow>,
+    terminals: Vec<crate::TerminalWindow>,
+    listers: Vec<lister::Deck>,
     buttonbar_edit_path: Vec<usize>,
     pub(crate) navigation_rows: Vec<crate::NavigationRow>,
     pub(crate) configuration_draft: Option<configuration::Draft>,
@@ -673,7 +692,7 @@ pub struct App {
     loader_cancel: [Option<Arc<AtomicBool>>; 2],
     waiting_loads: [Option<DirectoryRequest>; 2],
     drops: Option<(usize, arco_windows::FileDropAction, Vec<PathBuf>)>,
-    pointer_clicks: pointer::Clicks<(usize, Location, usize)>,
+    pointer_clicks: pointer::Clicks<(usize, Location, usize, Option<PathBuf>)>,
     ftp_clicks: pointer::Clicks<(ftp::Url, i32)>,
     context_menu_open: bool,
     bindings: shortcuts::Bindings,
@@ -737,6 +756,7 @@ pub fn run(
         rename_draft: None,
         viewer: None,
         staged_preview: None,
+        terminals: Vec::new(),
         listers: Vec::new(),
         buttonbar_edit_path: Vec::new(),
         navigation_rows: Vec::new(),
@@ -833,12 +853,36 @@ pub fn run(
         }
     });
     let weak = Rc::downgrade(&app);
+    lister::bind_reader(window.global::<Colors>());
+    window.on_settings_match(|query,index,label|{
+        let keywords=[
+            "Design Sprache Helligkeit Farben Akzent Darstellung Zeilenabstand Dichte hell dunkel Windows Update GitHub Aktualisierungen",
+            "Symbolleiste Toolbar Menü Fenster Pfad Breadcrumbs Tab Laufwerke Statusleiste Kommandozeile Funktionstasten",
+            "Versteckte Dateien Auswahl Markierung Ziffernblock Suche Tastatur Schnellfilter Ordner Maus",
+            "Tastenbelegung Befehle Tastatur Shortcut Kürzel",
+            "Schriftgröße Schriftart Segoe Arial Verdana",
+            "Kopieren Verschieben NTFS Rechte Ordner Datum SFTP Geschwindigkeit Durchsatz parallel Übertragung Protokoll Log Auftragsverlauf Wiederherstellung",
+            "Editor Programme Everything",
+            "Zip 7z Archive Kompression Entpacken Zone"
+        ];
+        let hay=format!("{} {}",label,keywords.get(index as usize).unwrap_or(&"")).to_lowercase();
+        query.split_whitespace().all(|word|hay.contains(&word.to_lowercase()))
+    });
     window.on_filter(move |side, value| {
         if let Some(app) = weak.upgrade() {
             let mut app = app.borrow_mut();
             let side = side as usize;
             let show_hidden = app.profile.show_hidden;
             app.set_active(side);
+            if let Some(pattern) = value.strip_prefix('~')
+                && let Err(e) = regex::RegexBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .build()
+            {
+                app.status(format!("Ungültiger Filter · {e}"));
+                return;
+            }
+            app.status("Bereit");
             app.panels[side]
                 .current_mut()
                 .filter(value.to_string(), show_hidden);
@@ -876,6 +920,22 @@ pub fn run(
     window.on_apply_settings(move |value, close| {
         if let Some(app) = weak.upgrade() {
             app.borrow_mut().apply_settings(value, close);
+        }
+    });
+    let weak = Rc::downgrade(&app);
+    window.on_change_rate(move |value| {
+        let Some(app) = weak.upgrade() else {
+            return false;
+        };
+        let app = app.borrow();
+        if let Ok(Some(limit)) = arco_app::network_transfer::parse_speed(&value)
+            && app.transfers.pausable()
+        {
+            app.transfers.local_rate.store(limit, Ordering::Relaxed);
+            app.ui().set_local_rate(limit.to_string().into());
+            true
+        } else {
+            false
         }
     });
     let weak = Rc::downgrade(&app);
@@ -1049,6 +1109,13 @@ pub fn run(
                 .push(path.clone());
         }
         EventResult::Propagate
+    });
+    let weak = Rc::downgrade(&app);
+    window.on_drop_tab(move |side, from, to| {
+        if let Some(app) = weak.upgrade() {
+            app.borrow_mut()
+                .drop_tab(side as usize, from as usize, to as usize);
+        }
     });
     let weak = Rc::downgrade(&app);
     window.on_select_tab(move |side, tab| {
@@ -1354,7 +1421,22 @@ pub fn run(
     window.window().on_close_requested(move || {
         if let Some(app) = weak.upgrade() {
             let mut app = app.borrow_mut();
-            if app.job.is_some() || app.transfers.has_network_work() {
+            if app.ui().get_settings_open()
+                || matches!(
+                    app.ui().get_dialog_kind().as_str(),
+                    "text-draft"
+                        | "configuration"
+                        | "navigation-editor"
+                        | "ftp-profiles"
+                        | "multi-rename"
+                        | "input"
+                        | "transfer-presets"
+                )
+            {
+                app.status("Bitte den offenen Dialog zuerst speichern oder schließen.");
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            if app.job.is_some() || app.transfers.pending_work() {
                 app.status(
                     "Ein Auftrag läuft. Beende ihn über Abbrechen oder warte auf das Ergebnis.",
                 );
@@ -1364,9 +1446,26 @@ pub fn run(
                 app.error("Arbeitsbereich speichern", &error.to_string());
                 return slint::CloseRequestResponse::KeepWindowShown;
             }
-            app.save();
+            if let Err(e) = app.save_checked() {
+                app.dialog(
+                    "confirm",
+                    Pending::Product(product::Action::ExitUnsaved),
+                    Dialog {
+                        title: "Profil konnte nicht gespeichert werden",
+                        description: &format!(
+                            "{e} Abbrechen, um die Änderungen zu sichern oder erneut zu speichern."
+                        ),
+                        confirm_label: "Ohne Speichern schließen",
+                        ..Default::default()
+                    },
+                );
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            for terminal in app.terminals.drain(..) {
+                terminal.invoke_close_terminal();
+            }
             for lister in app.listers.drain(..) {
-                lister.invoke_close_lister();
+                lister.window.invoke_close_lister();
             }
             app.close_separate_search();
         }
@@ -1377,6 +1476,23 @@ pub fn run(
         window.set_drives(strings(
             arco_windows::drives().iter().map(|path| display_path(path)),
         ));
+        if state.save_profile && !state.profile.disable_history {
+            let tx = state.sender.clone();
+            let profile = state.profile_path.clone();
+            std::thread::spawn(move || {
+                if transfer_queue::journal::has_interrupted(&profile) {
+                    let _ = tx.send(Event::RecoveryAvailable);
+                }
+            });
+        }
+        if state.profile.check_updates {
+            let tx = state.sender.clone();
+            std::thread::spawn(move || {
+                if let Ok(Some(update)) = product::processes::latest(&AtomicBool::new(false)) {
+                    let _ = tx.send(Event::UpdateAvailable(update));
+                }
+            });
+        }
         state.sync_shortcut_labels();
         state.sync_ui_settings();
         state.invalidate_wdx_columns();
@@ -1507,7 +1623,13 @@ impl App {
         let profile = &self.profile;
         let layout = &profile.layout;
         let ui = self.ui();
+        ui.global::<Colors>()
+            .set_accent_index(profile.accent.into());
         let mut settings = SettingsData {
+            check_updates: profile.check_updates,
+            keep_history: !profile.disable_history,
+            density: profile.density.min(2).into(),
+            accent_index: profile.accent.min(3).into(),
             toolbar: layout.toolbar,
             panel_toolbar: layout.panel_toolbar,
             drive_buttons: layout.drive_buttons,
@@ -1629,7 +1751,15 @@ impl App {
             return false;
         };
         self.pointer_clicks.click(
-            (side, self.panels[side].current().location(), row),
+            (
+                side,
+                self.panels[side].current().location(),
+                row,
+                self.panels[side]
+                    .current()
+                    .display_row(row)
+                    .map(|entry| entry.path.clone()),
+            ),
             point,
             Instant::now(),
             arco_windows::is_double_click,
@@ -1669,6 +1799,7 @@ impl App {
 
     pub fn publish(&self, side: usize) {
         self.ui().set_navigation_linked(self.navigation_linked());
+        self.panels[side].current().sync_tags(&self.profile.tags);
         let mut data = self.panels[side].snapshot(self.effective_light_theme());
         self.publish_columns(side, &mut data);
         self.publish_view_icons(side, &mut data);
@@ -1708,16 +1839,19 @@ impl App {
     }
 
     pub fn save(&mut self) {
+        if let Err(e) = self.save_checked() {
+            self.error("Profil speichern", &e.to_string());
+        }
+    }
+    fn save_checked(&mut self) -> io::Result<()> {
         if !self.save_profile {
-            return;
+            return Ok(());
         }
         self.profile.panels = [self.panels[0].saved(), self.panels[1].saved()];
         self.profile.active_panel = self.active;
         self.profile.split_ratio = self.ui().get_split_ratio();
         crate::window_placement::capture(self.ui().window(), &mut self.profile.window_placement);
-        if let Err(error) = self.profile.save(&self.profile_path) {
-            self.status(format!("Profil speichern: {error}"));
-        }
+        self.profile.save(&self.profile_path)
     }
 
     fn profile_snapshot(&self) -> Profile {
@@ -2123,7 +2257,9 @@ impl App {
     }
 
     fn drain(&mut self) {
-        self.listers.retain(|lister| lister.window().is_visible());
+        self.terminals.retain(|window| window.window().is_visible());
+        self.listers
+            .retain(|lister| lister.window.window().is_visible());
         let mut preview_failed = None;
         self.plugin_previews
             .retain_mut(|(name, host)| match host.try_wait() {
@@ -2174,6 +2310,8 @@ impl App {
                         }
                     }
                 }
+                Event::RecoveryAvailable=>self.remember_information("Unterbrochene Übertragung","Im Menü Dateien unter Auftragsverlauf und Wiederherstellung kannst du den Auftrag prüfen, erneut vorbereiten oder aus dem Verlauf entfernen."),
+                Event::UpdateAvailable(update) => {if self.profile.check_updates { self.completed(Outcome::Release(update)); }},
                 Event::PluginPrompt(ticket) => self.plugin_prompts.push_back(ticket),
                 Event::SshChallenge(challenge) => self.ssh_challenges.push_back(challenge),
                 #[cfg(windows)]
@@ -2773,6 +2911,32 @@ impl App {
             }
             Outcome::FileComment(path, comment) => self.show_comment(path, comment),
             Outcome::PrintPreview(title, body) => self.show_print_preview(title, body),
+            Outcome::Release(update) => self.offer_release(update),
+            Outcome::Space(map) => self.show_usage_map(map),
+            Outcome::GitStatus {
+                side,
+                request,
+                path,
+                summary,
+                marks,
+            } => {
+                let panel = &self.panels[side];
+                if panel.request == request
+                    && panel.current().is_local()
+                    && panel.current().path == path
+                {
+                    panel.current().git_status(marks);
+                }
+                self.text(
+                    "Git-Status",
+                    &format!("{}\n\n{summary}", display_path(&path)),
+                );
+            }
+            Outcome::TransferReview(task, text) => self.review_transfer(task, text),
+            Outcome::UndoResult(remaining, report) => {
+                self.transfers.retain_undo(remaining);
+                self.completed(Outcome::Report("Rückgängig".into(), report));
+            }
             Outcome::TransferFinished(report) => self.complete_transfer(report),
             Outcome::Notice(message) => {
                 self.remember_success(&message);
