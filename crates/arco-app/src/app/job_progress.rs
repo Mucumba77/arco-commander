@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Sample {
     pub phase: String,
     pub completed: u64,
+    pub logical: u64,
     pub total: Option<u64>,
     pub source: String,
     pub target: String,
@@ -54,6 +55,7 @@ pub(super) struct Tracker {
     sample: Sample,
     measured: bool,
     history: VecDeque<(Instant, u64)>,
+    speeds: VecDeque<u64>,
     paused: bool,
 }
 
@@ -66,6 +68,7 @@ impl Default for Tracker {
             sample: Sample::default(),
             measured: false,
             history: VecDeque::new(),
+            speeds: VecDeque::new(),
             paused: false,
         }
     }
@@ -137,7 +140,26 @@ impl Tracker {
                     |total| format!("{} {index} / {total}", tr("Eintrag")),
                 )
             });
+        if !paused && !waiting && self.measured {
+            if self.speeds.len() >= 24 {
+                self.speeds.pop_front();
+            }
+            self.speeds.push_back(speed.unwrap_or_default() as u64);
+        }
+        let peak = self.speeds.iter().copied().max().unwrap_or_default();
+        let trend = if peak > 0 {
+            self.speeds
+                .iter()
+                .map(|v| {
+                    ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+                        [((*v as f64 / peak as f64) * 8.).ceil() as usize]
+                })
+                .collect::<String>()
+        } else {
+            String::new()
+        };
         Some(JobMetrics {
+            trend: trend.into(),
             source: self.sample.source.as_str().into(),
             target: self.sample.target.as_str().into(),
             bytes: if !self.measured || (self.sample.completed == 0 && self.sample.total.is_none())
@@ -149,8 +171,8 @@ impl Tracker {
                     |total| {
                         format!(
                             "{} / {}",
-                            human_size(self.sample.completed),
-                            human_size(total)
+                            human_size(self.sample.completed.saturating_add(self.sample.logical)),
+                            human_size(total.saturating_add(self.sample.logical))
                         )
                     },
                 )

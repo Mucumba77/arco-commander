@@ -128,6 +128,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .join("Arco Commander")
             .join(profile_name("profile")),
     };
+    let first_start = !profile.exists()
+        && workspace.is_none()
+        && session_url.is_none()
+        && paths.iter().all(Option::is_none);
     let (mut saved, profile_error) = match Profile::load(&profile) {
         Ok(saved) => (saved, None),
         Err(error) => (Profile::default(), Some(error.to_string())),
@@ -180,6 +184,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = app.prepare_session_url(&url) {
             app.error("Sitzungs-URL öffnen", &error.to_string());
         }
+    }
+    if first_start {
+        state.borrow_mut().action("welcome");
     }
     slint::run_event_loop()?;
     Ok(())

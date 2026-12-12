@@ -2344,6 +2344,7 @@ mod workspace_tests {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedTab {
+    pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wfx_view: Option<WfxTabView>,
     pub title: String,
@@ -2488,6 +2489,8 @@ pub enum Language {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    #[serde(skip)]
+    baseline: storage::Baseline,
     #[serde(skip_serializing_if = "WindowPlacement::is_empty")]
     pub window_placement: WindowPlacement,
     version: u32,
@@ -2501,6 +2504,17 @@ pub struct Profile {
     pub ignore_enabled: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ignore_rules: String,
+    #[serde(default = "default_density")]
+    pub density: u8,
+    #[serde(default)]
+    pub check_updates: bool,
+    pub disable_history: bool,
+    #[serde(default)]
+    pub accent: u8,
+    #[serde(default)]
+    pub tags: std::collections::BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    pub smart_folders: std::collections::BTreeMap<String, (PathBuf, String)>,
     pub light_mode: bool,
     pub system_theme: bool,
     pub stacked: bool,
@@ -2625,6 +2639,13 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             window_placement: WindowPlacement::default(),
+            baseline: Default::default(),
+            density: 1,
+            check_updates: false,
+            disable_history: false,
+            accent: 0,
+            tags: Default::default(),
+            smart_folders: Default::default(),
             version: PROFILE_VERSION,
             panels: Default::default(),
             favorites: Vec::new(),
@@ -3022,34 +3043,8 @@ pub enum FtpAddressFamily {
     Ipv6,
 }
 
-impl Profile {
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let content = match fs::read(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        let profile: Self = serde_json::from_slice(&content).map_err(io::Error::other)?;
-        if profile.version != PROFILE_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported profile version",
-            ));
-        }
-        Ok(profile)
-    }
+mod storage;
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut staging = NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut staging, self).map_err(io::Error::other)?;
-        staging.write_all(b"\n")?;
-        staging.as_file().sync_all()?;
-        staging.persist(path).map_err(|error| error.error)?;
-        Ok(())
-    }
+fn default_density() -> u8 {
+    1
 }

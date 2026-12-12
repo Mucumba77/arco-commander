@@ -374,6 +374,9 @@ impl Panel {
                 if !tab.options.title.is_empty() {
                     item.label = short_label(&tab.options.title, 14);
                 }
+                if tab.options.pinned {
+                    item.label = format!("◆ {}", item.label).into();
+                }
                 item.locked = tab.options.lock != TabLock::Unlocked;
                 if let Some(color) = tab.view_colors().tab {
                     item.tint = crate::file_color(color);
@@ -396,6 +399,11 @@ impl Panel {
                 .collect(),
         };
         PanelData {
+            disk_used: tab
+                .space
+                .as_ref()
+                .filter(|s| s.total > 0)
+                .map_or(-1., |s| 1. - (s.available as f64 / s.total as f64) as f32),
             path: deferred_path
                 .unwrap_or_else(|| match &tab.shell {
                     Some(shell) if shell.address().starts_with(arco_windows::SHELL_PIDL_PREFIX) => {
@@ -821,6 +829,7 @@ impl Tab {
         extra: String,
         focus: Option<&Path>,
     ) {
+        self.model.git.borrow_mut().clear();
         self.duplicate_groups = None;
         for (index, entry) in entries.iter_mut().enumerate() {
             entry.list_order = index;
@@ -841,6 +850,17 @@ impl Tab {
         self.extra = extra;
         self.loaded = true;
         self.rebuild(show_hidden, focus);
+    }
+
+    pub(crate) fn git_status(&self, marks: BTreeMap<PathBuf, String>) {
+        self.model.git.replace(marks);
+        self.model.notify.reset();
+    }
+    pub(crate) fn sync_tags(&self, tags: &BTreeMap<PathBuf, String>) {
+        if self.is_local() && *self.model.tags.borrow() != *tags {
+            self.model.tags.replace(tags.clone());
+            self.model.notify.reset();
+        }
     }
 
     pub fn filter(&mut self, value: String, show_hidden: bool) {
@@ -1164,6 +1184,22 @@ impl Tab {
         self.marked_paths()
     }
 
+    pub(crate) fn lister_paths(&self) -> Vec<PathBuf> {
+        let selection = self.selection.borrow();
+        if selection.is_empty() {
+            return self
+                .display_row(self.cursor)
+                .filter(|e| e.kind == Kind::File)
+                .map(|e| e.path.clone())
+                .into_iter()
+                .collect();
+        }
+        self.display_rows()
+            .filter(|e| e.kind == Kind::File && selection.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
     pub fn selected_directories(&self) -> Vec<PathBuf> {
         if self.selection.borrow().is_empty() {
             return self
@@ -1261,8 +1297,7 @@ impl Tab {
 
     pub fn restore_selection(&mut self) {
         let saved = std::mem::take(&mut self.previous_selection);
-        let current = std::mem::take(&mut *self.selection.borrow_mut());
-        self.previous_selection = current;
+        self.previous_selection = self.selection.borrow().clone();
         self.replace_selection(|entry| saved.contains(&entry.path));
     }
 
@@ -1352,7 +1387,11 @@ impl Tab {
             self.toggle_current();
             self.anchor = row;
         } else {
-            self.replace_selection(|_| false);
+            if !self.selection.borrow().is_empty() {
+                let previous = std::mem::take(&mut *self.selection.borrow_mut());
+                self.selected_size = 0;
+                self.notify_selection(&previous);
+            }
             self.anchor = row;
         }
     }
@@ -1388,6 +1427,8 @@ impl Tab {
 }
 
 pub(crate) struct FileModel {
+    git: RefCell<BTreeMap<PathBuf, String>>,
+    tags: RefCell<BTreeMap<PathBuf, String>>,
     entries: Rc<Vec<Entry>>,
     visible: Vec<usize>,
     selected: Rc<RefCell<BTreeSet<PathBuf>>>,
@@ -1412,6 +1453,8 @@ impl FileModel {
             selected,
             parent,
             colors,
+            git: Default::default(),
+            tags: Default::default(),
             notify: ModelNotify::default(),
             wdx: RefCell::new(BTreeMap::new()),
             thumbnails: RefCell::new(BTreeMap::new()),
@@ -1556,6 +1599,16 @@ impl Model for FileModel {
             .find(|rule| rule.matches(&entry.name))
             .map(|rule| rule.color);
         Some(FileRow {
+            git: self
+                .git
+                .borrow()
+                .get(&entry.path)
+                .map_or_else(Default::default, |s| s.as_str().into()),
+            tag: self
+                .tags
+                .borrow()
+                .get(&entry.path)
+                .map_or_else(Default::default, |s| s.as_str().into()),
             comment: entry
                 .comment
                 .as_deref()

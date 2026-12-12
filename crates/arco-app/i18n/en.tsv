@@ -1987,3 +1987,24 @@ Pfadauflösungen (Sekunden)	Path lookups (seconds)
 0 schaltet den Cache aus. F2 lädt frisch vom Server.	0 disables caching. F2 reloads from the server.
 Server-Verzeichniscache leeren	Clear server directory cache
 Cache-Laufzeiten müssen zwischen 0 und 3600 Sekunden liegen.	Cache lifetimes must be between 0 and 3600 seconds.
+Auswahl in Lister-Tabs öffnen	Open selection in Lister tabs
+Eingabeaufforderung in Arco	Command Prompt in Arco
+Externes Terminal öffnen	Open external terminal
+Terminal öffnen	Open terminal
+Ansicht kopieren	Copy screen
+Einfügen	Paste
+Beenden	End session
+Strg+C	Ctrl+C
+F6 Leiste  ·  Strg+Umschalt+C / V	F6 Toolbar  ·  Ctrl+Shift+C / V
+Interaktive Sitzung	Interactive session
+Sichtbare Ausgabe kopiert	Screen copied
+Verbindung zum Terminal beendet.	Terminal disconnected.
+Vorheriger Tab	Previous tab
+Nächster Tab	Next tab
+Tab neu laden (F5)	Reload tab (F5)
+Tab schließen (Strg+W)	Close tab (Ctrl+W)
+Zeilennummern	Line numbers
+Syntax	Syntax
+Syntaxhervorhebung umschalten	Toggle syntax highlighting
+Daten prüfen und neue Dateien und Ordner für Rückgängig vormerken	Verify data and enable undo for new files and folders
+Arco prüft alle Dateien und Ordner vorab. Zusätzliche oder geänderte Einträge verhindern die Rücknahme.	Arco checks all files and folders first. Added or changed items block undo.

@@ -141,7 +141,11 @@ fn result_waits(outcome: &super::Outcome, kind: &str) -> bool {
         | O::StagedPreview(..)
         | O::RemoteLinkResolved { .. } => Some("viewer"),
         O::TextCompared(_, _, false) | O::BinaryCompared(_, _, false) => Some("text-comparison"),
-        O::FileComment(..)
+        O::Space(_)
+        | O::GitStatus { .. }
+        | O::Release(_)
+        | O::TransferReview(..)
+        | O::FileComment(..)
         | O::PrintPreview(..)
         | O::RenameNameList(..)
         | O::Ftp(_)

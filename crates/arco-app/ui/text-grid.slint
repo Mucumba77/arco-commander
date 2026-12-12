@@ -1,0 +1,21 @@
+// Use a single monospaced grid for source tokens and VT terminal cells.
+export struct PaintRun { value:string, start:int, cells:int, ink:color, fill:color, bold:bool }
+export struct PaintLine { parts:[PaintRun], plain:string }
+export component GridLine inherits Rectangle {
+    in property <PaintLine> data;
+    in property <length> cell-width;
+    clip:true;
+    accessible-role:text;
+    accessible-label:root.data.plain;
+    for run in root.data.parts : Rectangle {
+        x: run.start * root.cell-width;
+        width: run.cells * root.cell-width;
+        height: parent.height;
+        background: run.fill;
+        Text {
+            text: run.value; color: run.ink; font-family: "Consolas"; font-size: 15px;
+            font-weight: run.bold ? 600 : 400; vertical-alignment: center;
+            width: parent.width + 2px; height: parent.height;
+        }
+    }
+}

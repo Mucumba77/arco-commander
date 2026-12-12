@@ -1987,3 +1987,24 @@ Pfadauflösungen (Sekunden)	Résolution des chemins (secondes)
 0 schaltet den Cache aus. F2 lädt frisch vom Server.	0 désactive le cache. F2 recharge depuis le serveur.
 Server-Verzeichniscache leeren	Vider le cache des répertoires du serveur
 Cache-Laufzeiten müssen zwischen 0 und 3600 Sekunden liegen.	La durée de vie du cache doit être comprise entre 0 et 3600 secondes.
+Auswahl in Lister-Tabs öffnen	Ouvrir la sélection dans des onglets du Lister
+Eingabeaufforderung in Arco	Invite de commandes dans Arco
+Externes Terminal öffnen	Ouvrir un terminal externe
+Terminal öffnen	Ouvrir un terminal
+Ansicht kopieren	Copier la vue
+Einfügen	Coller
+Beenden	Terminer
+Strg+C	Ctrl+C
+F6 Leiste  ·  Strg+Umschalt+C / V	F6 Barre  ·  Ctrl+Maj+C / V
+Interaktive Sitzung	Session interactive
+Sichtbare Ausgabe kopiert	Vue copiée
+Verbindung zum Terminal beendet.	Terminal déconnecté.
+Vorheriger Tab	Onglet précédent
+Nächster Tab	Onglet suivant
+Tab neu laden (F5)	Recharger cet onglet (F5)
+Tab schließen (Strg+W)	Fermer cet onglet (Ctrl+W)
+Zeilennummern	Numéros de ligne
+Syntax	Syntaxe
+Syntaxhervorhebung umschalten	Activer ou désactiver la coloration syntaxique
+Daten prüfen und neue Dateien und Ordner für Rückgängig vormerken	Vérifier et permettre l’annulation pour les nouveaux fichiers et dossiers
+Arco prüft alle Dateien und Ordner vorab. Zusätzliche oder geänderte Einträge verhindern die Rücknahme.	Arco vérifie tous les fichiers et dossiers. Les ajouts ou modifications empêchent l’annulation.

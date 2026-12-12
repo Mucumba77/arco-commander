@@ -18,6 +18,7 @@ use arco_core::tools::{Hash, Preview, PreviewMode};
 use arco_core::{rename, tools};
 use arco_windows::ftp;
 use regex::Regex;
+use slint::ComponentHandle;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -38,6 +39,8 @@ pub(crate) struct RenameDraft {
 }
 
 pub enum Pending {
+    Product(crate::app::product::Action),
+    Journal(crate::app::JournalAction),
     ShellTransfer(Vec<PathBuf>, arco_windows::ShellAction, bool),
     ShellName(PathBuf, bool, bool),
     ShellElevation,
@@ -264,7 +267,7 @@ pub enum Pending {
     ApplyPluginImport(Vec<plugin::Registration>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum TransferDestination {
     Folder(PathBuf),
     Marked(Vec<PathBuf>),
@@ -521,7 +524,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("WCX-Archiv auflisten", "wcx-inspect"),
     ("Plugin-Verwaltung", "plugins"),
     ("Datei intern anzeigen", "view-internal"),
-    ("Lister in eigenem Fenster", "view-separate"),
+    ("Auswahl in Lister-Tabs öffnen", "view-separate"),
     ("Windows-Desktop im Dateifenster", "shell-desktop"),
     ("Dieser PC im Dateifenster", "shell-computer"),
     ("Weitere Windows-Orte …", "shell-virtual-folders"),
@@ -579,6 +582,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("Helles/Dunkles Thema", "theme"),
     ("Windows-Farbschema verwenden", "system-theme"),
     ("Terminal öffnen", "terminal"),
+    ("Eingabeaufforderung in Arco", "terminal-cmd"),
+    ("Externes Terminal öffnen", "terminal-external"),
     ("SSH-Terminal im Serverordner öffnen", "ssh-terminal"),
     ("SSH-Terminal im Anmeldeordner öffnen", "ssh-terminal-home"),
     ("Editor einstellen", "configure-editor"),
@@ -691,6 +696,9 @@ impl App {
             self.save();
             return;
         }
+        if self.product_action(command) {
+            return;
+        }
         if command == "about" {
             self.text("Über Arco Commander", &format!("Arco Commander {}\n\n{}\n\nMIT-Lizenz\nhttps://github.com/Mucumba77/arco-commander",crate::VERSION,crate::locale::tr("Dateiverwaltung mit zwei Dateifenstern für Windows.")));
             return;
@@ -787,8 +795,21 @@ impl App {
                 }
                 return;
             }
-            "view-separate" if self.current().is_local() => {
-                self.with_file(|app, path| app.open_lister(path));
+            "view-separate" | "view" if self.current().is_local() => {
+                let paths = self.current().lister_paths();
+                if command == "view" && paths.len() < 2 {
+                    self.with_file(|app, path| {
+                        if !app.preview_registered(&path) {
+                            app.view_file(path);
+                        }
+                    });
+                    return;
+                }
+                if paths.is_empty() {
+                    self.status("Wähle mindestens eine Datei.");
+                } else {
+                    self.open_lister_batch(paths);
+                }
                 return;
             }
             "viewer-detach" => {
@@ -1235,7 +1256,8 @@ impl App {
             "properties" => self.open_local_properties(),
             "explorer" => self.report(arco_windows::open(&self.current().path)),
             "terminal" if self.current().ftp.is_some() => self.open_server_terminal(true),
-            "terminal" => self.report(arco_windows::terminal(&self.current().path)),
+            "terminal" | "terminal-cmd" => self.open_terminal(command=="terminal-cmd"),
+            "terminal-external" => self.report(arco_windows::terminal(&self.current().path)),
             "ssh-terminal" | "ssh-terminal-home" => self.open_server_terminal(command == "ssh-terminal"),
             "copy-result" => self.report(arco_windows::copy_text(self.ui().get_dialog_value().as_str())),
             "copy-paths" if ftp => self.report(self.copy_remote_location(false)),
@@ -1505,14 +1527,24 @@ impl App {
     }
 
     fn navigate_key(&mut self, command: &str) -> bool {
+        let page = if matches!(command, "page-up" | "page-down") {
+            let n = if self.active == 0 {
+                self.ui().get_left_wdx_count()
+            } else {
+                self.ui().get_right_wdx_count()
+            };
+            (n - 1).max(1) as isize
+        } else {
+            1
+        };
         let mark = matches!(command, "select-up" | "select-down");
         let tab = self.current_mut();
         let old = tab.cursor;
         match command {
             "cursor-up" | "select-up" => tab.cursor_step(-1, mark),
             "cursor-down" | "select-down" => tab.cursor_step(1, mark),
-            "page-up" => tab.cursor_step(-18, false),
-            "page-down" => tab.cursor_step(18, false),
+            "page-up" => tab.cursor_step(-page, false),
+            "page-down" => tab.cursor_step(page, false),
             "cursor-first" => tab.cursor = 0,
             "cursor-last" => tab.cursor_end(),
             "up" => {
@@ -1592,6 +1624,7 @@ impl App {
         ui.set_review_rows(Default::default());
         ui.set_review_can_confirm(false);
         ui.set_review_can_edit(false);
+        crate::app::lister::clear_syntax(ui.global::<crate::Colors>());
         ui.set_viewer_image(slint::Image::default());
         ui.set_viewer_notice("".into());
         ui.set_file_conflict(Default::default());
@@ -1673,6 +1706,8 @@ impl App {
         target_folder: &str,
     ) -> io::Result<()> {
         match pending {
+            Pending::Product(action) => self.product_submit(action, value, second, option)?,
+            Pending::Journal(action) => self.journal_action(action, option)?,
             Pending::TabFileFilter(side, request) => {
                 if self.panels[side].request != request {
                     return Ok(());
@@ -2001,18 +2036,26 @@ impl App {
                     _ => Conflict::Fail,
                 };
                 self.current_mut().remember_selection();
-                self.enqueue_transfer(crate::app::TransferTask {
+                let task = crate::app::TransferTask {
+                    ticket: None,
+                    receipts: Default::default(),
                     paths,
                     destination: target,
                     operation,
                     mask,
                     conflict,
                     ask_conflicts: option == 0,
+                    verify: self.ui().get_verify_copy(),
                     ntfs: self.profile.transfer_ntfs,
                     descriptions: self.profile.transfer_descriptions,
                     filter: filter.map(Arc::new),
                     ignore: self.ignore_list(),
-                })?;
+                };
+                if self.ui().get_preview_copy() {
+                    self.preview_transfer(task);
+                } else {
+                    self.enqueue_transfer(task)?;
+                }
             }
             Pending::ShellTransfer(paths, action, elevated) => {
                 self.queue_shell_transfer(paths, action, elevated)
@@ -2036,6 +2079,7 @@ impl App {
                 self.start_delete_job(label, detail, move |job| {
                     let mut report = TransferReport::default();
                     let total = paths.len();
+                    let mut last_child = std::time::Instant::now();
                     for (index, path) in paths.into_iter().enumerate() {
                         if job.cancel.load(Ordering::Relaxed) {
                             report.cancelled = true;
@@ -2043,12 +2087,21 @@ impl App {
                         }
                         job.deletion_progress(display_path(&path), index, total);
                         let result = if permanent {
-                            delete_path(&path)
+                            delete_path(&path, &job.cancel, &mut |child| {
+                                if last_child.elapsed().as_millis() >= 120 {
+                                    job.deletion_progress(display_path(child), index, total);
+                                    last_child = std::time::Instant::now();
+                                }
+                            })
                         } else {
                             arco_windows::recycle(&path)
                         };
                         match result {
                             Ok(()) => report.completed += 1,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                report.cancelled = true;
+                                break;
+                            }
                             Err(error) => report
                                 .errors
                                 .push(format!("{}: {error}", display_path(&path))),
@@ -4973,6 +5026,7 @@ impl App {
         ui.set_dialog_description(viewer.description(&page).into());
         ui.set_viewer_notice("".into());
         viewer.update_page(&page);
+        crate::app::lister::syntax(&ui, &viewer, &page.text);
         ui.set_dialog_value(page.text.into());
         ui.set_dialog_options(strings(std::iter::empty::<&str>()));
         ui.set_viewer_back(!viewer.previous.is_empty());
@@ -5006,7 +5060,12 @@ fn selection_preview(paths: &[PathBuf]) -> String {
     selection
 }
 
-fn delete_path(path: &Path) -> io::Result<()> {
+fn delete_path(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    visit: &mut impl FnMut(&Path),
+) -> io::Result<()> {
+    files::check_cancel(cancel)?;
     let meta = fs::symlink_metadata(path)?;
     if files::is_link(&meta) {
         #[cfg(windows)]
@@ -5018,7 +5077,33 @@ fn delete_path(path: &Path) -> io::Result<()> {
         }
         fs::remove_file(path)
     } else if meta.is_dir() {
-        fs::remove_dir_all(path)
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            // No delete sharing. Pin each directory while visiting its children and never descend through reparse points.
+            let handle = fs::OpenOptions::new()
+                .access_mode(0x80)
+                .share_mode(3)
+                .custom_flags(0x02000000 | 0x00200000)
+                .open(path)?;
+            let opened = handle.metadata()?;
+            if !opened.is_dir()
+                || files::is_link(&opened)
+                || opened.creation_time() != meta.creation_time()
+            {
+                return Err(io::Error::other("Ordner wurde geändert."));
+            }
+            handle
+        };
+        for item in fs::read_dir(path)? {
+            let child = item?.path();
+            visit(&child);
+            delete_path(&child, cancel, visit)?;
+        }
+        #[cfg(windows)]
+        drop(guard);
+        files::check_cancel(cancel)?;
+        fs::remove_dir(path)
     } else {
         fs::remove_file(path)
     }
@@ -5296,4 +5381,27 @@ mod operation_dialog_tests {
         #[cfg(windows)]
         assert!(extraction_target("D:relativ", fixture.path()).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recursive_deletion_stops_between_children() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tree");
+    fs::create_dir(&dir).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(dir.join(name), []).unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let mut count = 0;
+    let error = delete_path(&dir, &cancel, &mut |_| {
+        count += 1;
+        if count == 2 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 }

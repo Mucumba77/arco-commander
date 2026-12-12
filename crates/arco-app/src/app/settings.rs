@@ -227,6 +227,10 @@ fn apply_configuration(
         2 => ListFont::Verdana,
         _ => ListFont::SegoeUi,
     };
+    draft.check_updates = value.check_updates;
+    draft.disable_history = !value.keep_history;
+    draft.density = value.density.clamp(0, 2) as u8;
+    draft.accent = value.accent_index.clamp(0, 3) as u8;
     draft.list_font_size = FILE_FONT_SIZES
         .get(value.list_font_size as usize)
         .copied()

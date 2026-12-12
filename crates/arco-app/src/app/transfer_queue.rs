@@ -13,10 +13,12 @@ use std::fs::Metadata;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod journal;
 mod network;
 pub(crate) use network::{Access, NetworkTransfer};
 const QUEUE_ACTION_START: usize = 6;
@@ -31,6 +33,9 @@ pub(crate) struct TransferTask {
     pub destination: TransferDestination,
     pub operation: Transfer,
     pub mask: String,
+    pub verify: bool,
+    pub ticket: Option<journal::Ticket>,
+    pub receipts: Arc<std::sync::Mutex<Vec<journal::Receipt>>>,
     pub conflict: Conflict,
     pub ask_conflicts: bool,
     pub ntfs: files::NtfsCopyOptions,
@@ -63,7 +68,7 @@ impl TransferTask {
         &self,
         job: &JobContext,
         paused: &AtomicBool,
-        rate_kib: u32,
+        rate_kib: &AtomicU32,
     ) -> io::Result<TransferReport> {
         let remaining = Cell::new(None);
         let resolve = |conflict: FileConflict<'_>| {
@@ -87,7 +92,22 @@ impl TransferTask {
             }
             files::check_cancel(&job.cancel)
         };
+        let record = |source: &Path, target: &Path| {
+            if target.is_dir() {
+                job.phase("Ordnerinhalt für Rückgängig prüfen …");
+            }
+            if let Ok(entry) = journal::receipt(
+                source,
+                target,
+                self.operation == Transfer::Move,
+                &job.cancel,
+            ) && let Ok(mut batch) = self.receipts.lock()
+            {
+                batch.push(entry);
+            }
+        };
         let policy = files::TransferPolicy {
+            created: self.verify.then_some(&record as &dyn Fn(&Path, &Path)),
             conflict: self.conflict,
             resolve_conflict: self
                 .ask_conflicts
@@ -101,13 +121,35 @@ impl TransferTask {
             .then_some(super::metadata_actions::apply_description_attributes),
             ignore: self.ignore.as_deref(),
             filter: self.filter.as_deref(),
+            verify: self.verify,
             before_entry: (self.operation == Transfer::Move).then_some(&wait_before_move),
         };
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut previous_bytes = 0;
         job.phase("Dateiumfang wird ermittelt …");
-        let usage =
-            files::measure_ignoring(&self.paths, &job.cancel, self.ignore.as_deref(), |_| {})?;
+        let mut usage = files::Usage::default();
+        let mut native_trees = std::collections::BTreeMap::new();
+        for path in &self.paths {
+            files::check_cancel(&job.cancel)?;
+            let part = files::measure_ignoring(
+                std::slice::from_ref(path),
+                &job.cancel,
+                self.ignore.as_deref(),
+                |file| {
+                    if last.elapsed() >= Duration::from_millis(200) {
+                        job.progress(display_path(file));
+                        last = Instant::now();
+                    }
+                },
+            )?;
+            if part.directories > 0 {
+                native_trees.insert(path.clone(), (part.bytes, part.files));
+            }
+            usage.bytes = usage.bytes.saturating_add(part.bytes);
+            usage.files += part.files;
+            usage.links += part.links;
+            usage.errors.extend(part.errors);
+        }
         let targets = match &self.destination {
             TransferDestination::Marked(targets) => targets.len(),
             _ => 1,
@@ -115,43 +157,62 @@ impl TransferTask {
         let totals_known = usage.errors.is_empty() && usage.links == 0 && self.filter.is_none();
         let total_bytes = totals_known.then(|| usage.bytes.saturating_mul(targets as u64));
         let total_files = totals_known.then(|| usage.files.saturating_mul(targets));
-        let mut current = None;
+        let mut current: Option<(PathBuf, PathBuf)> = None;
         let mut transferred = 0u64;
+        let mut logical = 0u64;
         let mut file_index = 0usize;
         let mut progress = |target: &Path, progress: files::Progress<'_>| {
-            let key = (target.to_path_buf(), progress.path.to_path_buf());
-            if current.as_ref() != Some(&key) {
-                current = Some(key);
+            if current
+                .as_ref()
+                .is_none_or(|(t, p)| t != target || p != progress.path)
+            {
+                current = Some((target.to_owned(), progress.path.to_owned()));
                 previous_bytes = 0;
                 file_index += 1;
             }
-            let delta = progress.copied.saturating_sub(previous_bytes);
+            let metadata_only = progress.phase != files::ProgressPhase::Data;
+            if metadata_only {
+                let (size, count) = native_trees
+                    .get(progress.path)
+                    .copied()
+                    .unwrap_or((progress.total, 1));
+                file_index = file_index.saturating_sub(1) + count;
+                logical = logical.saturating_add(size);
+            }
+            let delta = if metadata_only {
+                0
+            } else {
+                progress.copied.saturating_sub(previous_bytes)
+            };
             previous_bytes = progress.copied;
             transferred = transferred.saturating_add(delta);
-            let mut delay = if rate_kib == 0 {
-                Duration::ZERO
-            } else {
-                Duration::from_secs_f64(delta as f64 / (f64::from(rate_kib) * 1024.0))
-            };
-            while paused.load(Ordering::Relaxed) || !delay.is_zero() {
+            let mut due = delta as f64;
+            loop {
                 if job.cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 if paused.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(40));
-                } else {
-                    let step = delay.min(Duration::from_millis(40));
-                    std::thread::sleep(step);
-                    delay -= step;
+                    continue;
                 }
+                let rate = f64::from(rate_kib.load(Ordering::Relaxed)) * 1024.0;
+                if rate == 0. || due <= 0. {
+                    break;
+                }
+                let before = Instant::now();
+                std::thread::sleep(Duration::from_secs_f64((due / rate).min(0.040)));
+                due -= before.elapsed().as_secs_f64() * rate;
             }
-            if last.elapsed() >= Duration::from_millis(100) || progress.copied == progress.total {
+            if last.elapsed() >= Duration::from_millis(100)
+                || (progress.copied == progress.total && total_files == Some(file_index))
+            {
                 last = Instant::now();
                 job.measured_progress(
                     String::new(),
                     super::job_progress::Sample {
                         completed: transferred,
-                        total: total_bytes,
+                        total: total_bytes.map(|n| n.saturating_sub(logical)),
+                        logical,
                         source: display_path(progress.path),
                         target: display_path(target),
                         items: Some((file_index, total_files)),
@@ -439,6 +500,9 @@ mod tests {
             destination: TransferDestination::Folder(target.clone()),
             operation: Transfer::Copy,
             mask: String::new(),
+            verify: true,
+            ticket: None,
+            receipts: Default::default(),
             conflict: Conflict::Fail,
             ask_conflicts: true,
             ntfs: Default::default(),
@@ -452,7 +516,8 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             sender,
         };
-        let worker = std::thread::spawn(move || task.run(&job, &AtomicBool::new(false), 0));
+        let worker =
+            std::thread::spawn(move || task.run(&job, &AtomicBool::new(false), &AtomicU32::new(0)));
         let deadline = Instant::now() + Duration::from_secs(4);
         let ticket = loop {
             match receiver
@@ -499,6 +564,9 @@ mod tests {
             destination: TransferDestination::Folder(target.clone()),
             operation: Transfer::Copy,
             mask: String::new(),
+            verify: true,
+            ticket: None,
+            receipts: Default::default(),
             conflict: Conflict::Fail,
             ask_conflicts: false,
             ntfs: Default::default(),
@@ -514,7 +582,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             sender,
         };
-        let worker = std::thread::spawn(move || task.run(&job, &worker_pause, 0));
+        let worker = std::thread::spawn(move || task.run(&job, &worker_pause, &AtomicU32::new(0)));
         let start = Instant::now();
         while fs::read_dir(&target).unwrap().next().is_none()
             && !worker.is_finished()
@@ -545,6 +613,9 @@ mod tests {
             destination: TransferDestination::Folder(target.clone()),
             operation: Transfer::Move,
             mask: String::new(),
+            verify: true,
+            ticket: None,
+            receipts: Default::default(),
             conflict: Conflict::Fail,
             ask_conflicts: false,
             ntfs: Default::default(),
@@ -560,7 +631,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             sender,
         };
-        let worker = std::thread::spawn(move || task.run(&job, &worker_pause, 0));
+        let worker = std::thread::spawn(move || task.run(&job, &worker_pause, &AtomicU32::new(0)));
         let deadline = Instant::now() + Duration::from_secs(4);
         let observed = loop {
             match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -593,16 +664,26 @@ mod tests {
 
 #[derive(Default)]
 pub(super) struct Queue {
+    pub(super) local_rate: Arc<AtomicU32>,
     waiting: VecDeque<(u64, QueuedTransfer)>,
     current: Option<Running>,
     network: Vec<network::Running>,
     connections: arco_windows::ftp::TransferConnections,
     retry: Option<TransferTask>,
+    undo: Vec<Vec<journal::Receipt>>,
     pub(super) prompts: VecDeque<ConflictTicket>,
     next_id: u64,
 }
 
 impl Queue {
+    pub(super) fn retain_undo(&mut self, remaining: Vec<journal::Receipt>) {
+        if !remaining.is_empty() {
+            self.undo.push(remaining);
+        }
+    }
+    pub(super) fn pending_work(&self) -> bool {
+        !self.waiting.is_empty() || self.current.is_some() || !self.network.is_empty()
+    }
     pub(super) fn has_network_work(&self) -> bool {
         !self.network.is_empty()
             || self.waiting.iter().any(|(_, task)| {
@@ -687,7 +768,14 @@ impl App {
         );
     }
 
-    pub(crate) fn enqueue_transfer(&mut self, task: TransferTask) -> io::Result<()> {
+    pub(crate) fn enqueue_transfer(&mut self, mut task: TransferTask) -> io::Result<()> {
+        if self.transfers.waiting.len() >= 256 {
+            return Err(io::Error::other("Warteschlange voll."));
+        }
+        if self.save_profile && !self.profile.disable_history {
+            task.ticket = Some(journal::Ticket::start(&self.profile_path, &task)?);
+        }
+        task.receipts = Default::default();
         self.enqueue_work(QueuedTransfer::Local(task))
     }
 
@@ -842,15 +930,33 @@ impl App {
         {
             return;
         }
-        if let Some(access) = network {
-            if network::can_start(
-                access,
-                self.transfers.network.iter().map(|job| &job.access),
-                limit,
-            ) && let Some(slot) = self.transfers.connections.try_claim()
-            {
-                let (id, task) = self.transfers.waiting.pop_front().unwrap();
-                self.start_network_transfer(id, task, slot);
+        if network.is_some() {
+            // Independent jobs can pass a blocked connection, but never a local job or earlier dependent write.
+            let mut earlier = Vec::new();
+            for (index, (_, task)) in self.transfers.waiting.iter().enumerate() {
+                let QueuedTransfer::Virtual {
+                    network: Some(request),
+                    ..
+                } = task
+                else {
+                    break;
+                };
+                if auto_in_editor && index > 0 {
+                    break;
+                }
+                if network::can_start(
+                    &request.access,
+                    self.transfers.network.iter().map(|job| &job.access),
+                    limit,
+                ) && network::can_start(&request.access, earlier.iter().copied(), usize::MAX)
+                {
+                    if let Some(slot) = self.transfers.connections.try_claim() {
+                        let (id, task) = self.transfers.waiting.remove(index).unwrap();
+                        self.start_network_transfer(id, task, slot);
+                    }
+                    break;
+                }
+                earlier.push(&request.access);
             }
             return;
         }
@@ -891,7 +997,9 @@ impl App {
             local: Some((task.clone(), paused.clone())),
             ftp_draft: None,
         });
-        let rate = self.profile.transfer_rate_kib;
+        let rate = Arc::new(AtomicU32::new(self.profile.transfer_rate_kib));
+        self.transfers.local_rate = rate.clone();
+        ui.set_local_rate(self.profile.transfer_rate_kib.to_string().into());
         let kind = if task.operation == Transfer::Move {
             OperationKind::Move
         } else {
@@ -908,7 +1016,7 @@ impl App {
         let mut presentation = JobDescription::files(kind, &task.paths, Path::new(""));
         presentation.target = target;
         self.start_operation_job(task.label(), true, presentation, move |job| {
-            let mut report = match task.run(&job, &paused, rate) {
+            let mut report = match task.run(&job, &paused, &rate) {
                 Ok(report) => report,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => TransferReport {
                     cancelled: true,
@@ -923,6 +1031,11 @@ impl App {
                 && let Err(error) = write_log(&log, &task.describe(), &report)
             {
                 report.errors.push(format!("Transferprotokoll · {error}"));
+            }
+            if let Some(ticket) = &task.ticket
+                && let Err(e) = ticket.finish(&report)
+            {
+                report.errors.push(format!("Auftragsverlauf · {e}"))
             }
             Ok(Outcome::TransferFinished(report))
         });
@@ -948,15 +1061,28 @@ impl App {
         else {
             return;
         };
-        let label = task.label();
+        let mut label = task.label().to_owned();
+        if let Ok(mut batch) = task.receipts.lock() {
+            if task.verify && report.completed > 0 {
+                let _ = write!(label, " · {} Ziele für Rückgängig vorgemerkt", batch.len());
+            }
+            if !batch.is_empty() {
+                if self.transfers.undo.len() >= 20 {
+                    self.transfers.undo.remove(0);
+                }
+                self.transfers.undo.push(std::mem::take(&mut *batch));
+            }
+        }
+        self.transfers.retry = None;
         if (report.cancelled || !report.errors.is_empty()) && task.operation == Transfer::Copy {
             self.transfers.retry = Some(TransferTask {
-                conflict: Conflict::Skip,
-                ask_conflicts: false,
+                ticket: None,
+                conflict: Conflict::Fail,
+                ask_conflicts: true,
                 ..task
             });
         }
-        self.completed(Outcome::Report(label.into(), report));
+        self.completed(Outcome::Report(label, report));
     }
 
     pub(crate) fn open_transfer_manager(&mut self) {
@@ -1060,6 +1186,7 @@ impl App {
                     io::Error::other("Keine fehlgeschlagene lokale Kopie vorhanden.")
                 })?;
                 self.enqueue_transfer(task)?;
+                self.transfers.retry = None;
             }
             4 => self.open_settings(super::SettingsPage::Transfers),
             5 => {
@@ -1169,6 +1296,11 @@ impl App {
                 0 if index > 0 => waiting.swap(index, index - 1),
                 1 if index + 1 < waiting.len() => waiting.swap(index, index + 1),
                 2 => {
+                    if let Some((_, QueuedTransfer::Local(task))) = waiting.get(index)
+                        && let Some(ticket) = &task.ticket
+                    {
+                        ticket.discard();
+                    }
                     if let Some((
                         _,
                         QueuedTransfer::Virtual {

@@ -1,5 +1,15 @@
 # Änderungen
 
+## 2.0.0 · 12. Dezember 2026
+
+- Lokale Aufträge prüfen überlappende Quellen und Zielnamen vor dem ersten Schreibzugriff. Auch Verschieben ohne Kopie und übersprungene Dateien zählen beim Gesamtfortschritt.
+- F5 und F6 bieten eine Vorschau und eine optionale Datenprüfung. Der Auftragsverlauf kann unterbrochene Aufträge erneut vorbereiten. Geprüfte neue Dateien und vollständige neue Ordnerbäume lassen sich in der laufenden Sitzung zurücknehmen. Arco prüft Änderungen und belegte Ursprungsnamen vorab.
+- Interaktives Terminal für PowerShell und CMD mit Verlauf, ANSI-Farben und Größenanpassung. Die externe Konsole bleibt verfügbar.
+- F3 öffnet mehrere markierte Dateien in Lister-Tabs. Die Textvorschau bietet umschaltbare Syntaxfarben und Zeilennummern.
+- Zusätzliche Bedienelemente für Durchsatz, Tab-Reihenfolge, Zeilenabstand, Akzentfarbe, Einstellungen und Lister. Die Warteschlange berücksichtigt Abhängigkeiten zwischen Netzwerkaufträgen.
+- Gemeinsame Profile erkennen parallele Änderungen, sichern den vorherigen Stand und erlauben separate Exporte von Design und Profil.
+- Farbmarkierungen, intelligente Ordner, Speicherbelegung, Git-Status, PowerShell-Ausgabe, Einrichtungshilfe und optionale Updateprüfung. [Einzelheiten](docs/releases/v2.0.0.md).
+
 ## 1.9.0 · 30. November 2026
 
 - Arco liest und bearbeitet WinSCP-verschlüsselte SFTP-Ordner direkt im Dateifenster. Dazu gehören Arbeitskopien mit Rückübertragung, Ordneranlage, Umbenennen, Abgleich und Klartext-Prüfsummen.
